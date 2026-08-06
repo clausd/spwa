@@ -16,3 +16,6 @@ dev.db
 dev.db-shm
 dev.db-wal
 .do_pq_admin_url
+
+# ad-hoc files that landed here from other work — never commit
+textbook-booklet.pdf
