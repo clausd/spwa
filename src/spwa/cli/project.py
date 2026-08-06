@@ -33,6 +33,7 @@ class Project:
     dev_stack: str = ""
     package: str = ""
     capabilities: Capabilities = field(default_factory=Capabilities)
+    persistent_dirs: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -63,6 +64,8 @@ def _load(path: Path) -> Project:
     caps = data.get("capabilities", {})
     stacks = data.get("stacks", {})
     name = app.get("name") or path.parent.name
+    raw_persistent = app.get("persistent_dirs", []) or []
+    persistent = [_clean_persistent(p) for p in raw_persistent if p]
     return Project(
         root=path.parent,
         name=name,
@@ -77,8 +80,26 @@ def _load(path: Path) -> Project:
             mail=bool(caps.get("mail", False)),
             cron=bool(caps.get("cron", False)),
         ),
+        persistent_dirs=persistent,
         raw=data,
     )
+
+
+def _clean_persistent(p: str) -> str:
+    """Normalize a persistent dir entry.
+
+    Must be relative (no leading /), no .. traversal, no absolute paths.
+    Trailing slash is added — matches rsync's directory-exclude form and
+    signals `mkdir -p` shape at create time.
+    """
+    p = str(p).strip().rstrip("/")
+    if not p:
+        raise click.ClickException(f"empty entry in [app].persistent_dirs")
+    if p.startswith("/") or ".." in Path(p).parts:
+        raise click.ClickException(
+            f"[app].persistent_dirs entry {p!r} must be a relative path with no '..'"
+        )
+    return p + "/"
 
 
 def _default_package(name: str) -> str:
@@ -107,6 +128,9 @@ def save_project(project: Project) -> Path:
         data["stacks"]["default"] = project.stack
     if project.dev_stack:
         data["stacks"]["dev"] = project.dev_stack
+    if project.persistent_dirs:
+        # Strip trailing / for the pretty round-trip; _clean_persistent adds it back on load.
+        data["app"]["persistent_dirs"] = [p.rstrip("/") for p in project.persistent_dirs]
 
     path = project.root / PROJECT_FILE
     path.write_text(

@@ -61,11 +61,34 @@ RSYNC_EXCLUDES = (
     ".git/", ".venv/", ".pytest_cache/", "__pycache__/", "node_modules/",
     "*.pyc", ".DS_Store", ".spwa/", ".claude/", ".github/",
     "dev.db*", "*.egg-info/",
-    # Persistent runtime state that BELONGS ON THE BOX — never overwrite.
-    # Without these, `rsync --delete` on `spwa update` will clobber whatever
-    # the app has been writing between deploys (user uploads, generated files).
-    "uploads/",
+    # NOTE: apps declare their own runtime-persistent directories in
+    # spwa.toml under [app].persistent_dirs — those get added to this
+    # exclude list per-call (see _rsync_excludes_for_project below).
 )
+
+
+def _rsync_excludes_for_project(project: project_mod.Project) -> tuple[str, ...]:
+    """RSYNC_EXCLUDES + the app's declared persistent dirs.
+
+    Persistent dirs are runtime-writable (uploads, user-generated files, etc.)
+    and MUST NOT be touched by `rsync --delete` on `spwa update` — clobbering
+    them would destroy live user data.
+    """
+    return RSYNC_EXCLUDES + tuple(project.persistent_dirs)
+
+
+def _ensure_persistent_dirs(host: Host, project: project_mod.Project,
+                            deploy_dir: str, system_user: str) -> None:
+    """Create each declared persistent dir on the target if missing.
+
+    Idempotent: `mkdir -p` never overwrites. `chown` is unconditional so ownership
+    stays correct across user renames, but the dir contents are never touched.
+    """
+    for rel in project.persistent_dirs:
+        p = f"{deploy_dir}/{rel.rstrip('/')}"
+        # -p is idempotent; chown at parent only (not -R) so file mtimes stay put
+        # on existing content. Fresh dirs are empty so recursion doesn't matter.
+        ssh_run(host, f"mkdir -p {p} && chown {system_user}:{system_user} {p}")
 
 
 def _host_from_stack(stack: dict[str, Any]) -> Host:
@@ -659,8 +682,10 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
     ssh_run(host, f"id -u {system_user} >/dev/null 2>&1 || useradd -r -s /bin/bash -d {deploy_dir} {system_user}")
     ssh_run(host, f"mkdir -p {deploy_dir} && chown -R {system_user}:{system_user} {deploy_dir}")
 
-    click.echo(f"3. Rsyncing code → {deploy_dir}…")
-    rsync_up(host, str(project.root), deploy_dir, excludes=RSYNC_EXCLUDES)
+    click.echo(f"3. Rsyncing code → {deploy_dir} (persistent dirs preserved)…")
+    _ensure_persistent_dirs(host, project, deploy_dir, system_user)
+    rsync_up(host, str(project.root), deploy_dir,
+             excludes=_rsync_excludes_for_project(project))
     ssh_run(host, f"chown -R {system_user}:{system_user} {deploy_dir}")
 
     # Ship the spwa framework alongside the app. `spwa` is a name taken on PyPI
@@ -739,8 +764,10 @@ def cmd_update(stack_override: str | None = None) -> None:
     deploy_dir = _effective_deploy_dir(stack, app_name)
     system_user = _effective_user(stack, app_name)
 
-    click.echo(f"1. Rsyncing code → {deploy_dir}…")
-    rsync_up(host, str(project.root), deploy_dir, excludes=RSYNC_EXCLUDES)
+    click.echo(f"1. Rsyncing code → {deploy_dir} (persistent dirs preserved)…")
+    _ensure_persistent_dirs(host, project, deploy_dir, system_user)
+    rsync_up(host, str(project.root), deploy_dir,
+             excludes=_rsync_excludes_for_project(project))
     ssh_run(host, f"chown -R {system_user}:{system_user} {deploy_dir}")
 
     spwa_source = Path(__file__).resolve().parents[3]
