@@ -211,9 +211,10 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
 
 
 @main.command("update")
-def cmd_update() -> None:
+@click.option("--stack", "stack_override", help="Override [stacks].default from spwa.toml.")
+def cmd_update(stack_override: str | None) -> None:
     """Push a new version to an already-deployed app."""
-    deploy_mod.cmd_update()
+    deploy_mod.cmd_update(stack_override)
 
 
 @main.command("adopt")

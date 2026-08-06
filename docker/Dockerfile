@@ -8,7 +8,7 @@
 #   ssh -p 2222 root@localhost    # SSH in (test key)
 #   tb server setup ...           # run the real tb flow against it
 
-FROM ubuntu:22.04
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV container=docker
@@ -56,9 +56,10 @@ RUN mkdir -p /run/sshd \
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 
 # ── PostgreSQL: local trust for unix socket, md5 for TCP ─────────────────────
-RUN echo "local all all trust" > /etc/postgresql/14/main/pg_hba.conf \
-    && echo "host all all 0.0.0.0/0 md5" >> /etc/postgresql/14/main/pg_hba.conf \
-    && echo "host all all ::0/0 md5" >> /etc/postgresql/14/main/pg_hba.conf \
+RUN PGVER=$(ls /etc/postgresql/) \
+    && echo "local all all trust"       >  /etc/postgresql/$PGVER/main/pg_hba.conf \
+    && echo "host all all 0.0.0.0/0 md5" >> /etc/postgresql/$PGVER/main/pg_hba.conf \
+    && echo "host all all ::0/0 md5"    >> /etc/postgresql/$PGVER/main/pg_hba.conf \
     && systemctl enable postgresql
 
 # ── Init script: runs once at first boot to set up SSH key + pg password ─────
@@ -67,20 +68,21 @@ RUN chmod +x /usr/local/bin/init-throwback.sh
 
 # PostgreSQL: bypass pg_ctlcluster (forks, confuses systemd in containers).
 # Run postgres directly so systemd can track the PID.
-RUN printf '[Unit]\n\
-Description=PostgreSQL 14 for throwback\n\
+RUN PGVER=$(ls /etc/postgresql/) \
+    && printf '[Unit]\n\
+Description=PostgreSQL (spwa docker-sim)\n\
 After=network.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
 User=postgres\n\
-ExecStart=/usr/lib/postgresql/14/bin/postgres -D /var/lib/postgresql/14/main -c config_file=/etc/postgresql/14/main/postgresql.conf -c listen_addresses=0.0.0.0\n\
+ExecStart=/usr/lib/postgresql/'"$PGVER"'/bin/postgres -D /var/lib/postgresql/'"$PGVER"'/main -c config_file=/etc/postgresql/'"$PGVER"'/main/postgresql.conf -c listen_addresses=0.0.0.0\n\
 ExecReload=/bin/kill -HUP $MAINPID\n\
 Restart=on-failure\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n' > /etc/systemd/system/postgresql-throwback.service \
-    && systemctl disable postgresql postgresql@14-main 2>/dev/null || true \
+    && systemctl disable postgresql "postgresql@$PGVER-main" 2>/dev/null || true \
     && systemctl enable postgresql-throwback
 
 # Create a oneshot systemd unit to run init on first boot

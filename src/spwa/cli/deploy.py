@@ -405,6 +405,11 @@ def _apply_migrations_remote(host: Host, project: project_mod.Project,
 
     Uses the per-app DATABASE_URL (same one systemd will export) so migrations
     run as the app user, not the admin — matches production access reality.
+
+    For adopted apps, the framework schema step is skipped entirely: the tables
+    already exist (from the pre-spwa era) and the app user may not own them,
+    so running CREATE INDEX IF NOT EXISTS would fail with "must be owner of
+    table". App migrations still run.
     """
     if not project.capabilities.db:
         return
@@ -412,16 +417,25 @@ def _apply_migrations_remote(host: Host, project: project_mod.Project,
     fw = SQL_DIR / f"framework-{dialect}.sql"
     deploy_dir = _effective_deploy_dir(stack, app_name)
     system_user = _effective_user(stack, app_name)
+    is_adopted = "adopted_from" in stack.get("apps", {}).get(app_name, {})
     remote_fw = f"{deploy_dir}/.spwa/framework.sql"
     ssh_run(host, f"sudo -u {system_user} mkdir -p {deploy_dir}/.spwa")
     scp_up(host, str(fw), f"/tmp/spwa-framework-{app_name}.sql")
     ssh_run(host, f"mv /tmp/spwa-framework-{app_name}.sql {remote_fw} && chown {system_user}:{system_user} {remote_fw}")
 
+    # For adopted apps skip framework — but still create _migrations so app
+    # migrations can be tracked. It's a fresh table nobody else owns.
     migrations_remote = f"{deploy_dir}/migrations"
     client = "psql -v ON_ERROR_STOP=1" if dialect == "postgres" else "mysql"
+    fw_step = (
+        f'{client} "$DATABASE_URL" -c "CREATE TABLE IF NOT EXISTS _migrations '
+        f'(name VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"'
+        if is_adopted else
+        f'{client} "$DATABASE_URL" < {remote_fw}'
+    )
     script = "\n".join([
         "#!/bin/bash", "set -euo pipefail",
-        f'{client} "$DATABASE_URL" < {remote_fw}',
+        fw_step,
         f'if [ -d "{migrations_remote}" ]; then',
         f'  APPLIED=$({client} "$DATABASE_URL" -Atc "SELECT name FROM _migrations" 2>/dev/null || true)',
         f'  for f in {migrations_remote}/*.sql; do',
@@ -700,9 +714,9 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
     click.echo(f"deployed {app_name} to stack '{stack_name}'  →  {scheme}://{domain}/")
 
 
-def cmd_update() -> None:
+def cmd_update(stack_override: str | None = None) -> None:
     project = project_mod.require_project()
-    stack_name = _resolve_stack_name(project, None)
+    stack_name = _resolve_stack_name(project, stack_override)
     stack = vault.load_stack(stack_name)
     app_name = project.name
     if app_name not in stack.get("apps", {}):
