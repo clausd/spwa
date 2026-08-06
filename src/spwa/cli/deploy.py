@@ -458,10 +458,14 @@ def _apply_migrations_remote(host: Host, project: project_mod.Project,
         scp_up(host, local_script, remote_script)
         ssh_run(host, f"chmod +x {remote_script} && chown {system_user}:{system_user} {remote_script}")
         db_url = _effective_database_url(stack, app_name)
+        # psql/mysql don't understand SQLAlchemy driver hints (`postgresql+psycopg2://`,
+        # `mysql+pymysql://`) — strip them so the CLI can parse the URL.
+        psql_url = db_url.replace("postgresql+psycopg2://", "postgresql://") \
+                         .replace("mysql+pymysql://", "mysql://")
         # sudo -u strips env by default; use --preserve-env after `env` sets DATABASE_URL.
         ssh_run(host,
             f"sudo --preserve-env=DATABASE_URL -u {system_user} "
-            f"env DATABASE_URL={shlex_quote(db_url)} bash {remote_script}")
+            f"env DATABASE_URL={shlex_quote(psql_url)} bash {remote_script}")
     finally:
         Path(local_script).unlink(missing_ok=True)
 
