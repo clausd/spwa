@@ -1,0 +1,25 @@
+[Unit]
+Description={{ app_name }} (spwa)
+After=network.target
+
+[Service]
+Type=simple
+User={{ system_user }}
+Group={{ system_user }}
+
+RuntimeDirectory={{ app_name }}
+RuntimeDirectoryMode=0755
+
+WorkingDirectory={{ deploy_dir }}
+
+{{ environment_lines }}
+
+ExecStart={{ deploy_dir }}/.venv/bin/uvicorn {{ package }}.main:app \
+    --uds {{ socket_path }} \
+    --workers {{ workers }}
+
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

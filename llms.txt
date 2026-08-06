@@ -1,0 +1,222 @@
+# spwa — AI Agent Reference
+
+> Dense reference for coding agents. Human docs live in README.md.
+
+## What spwa provides
+
+- **Runtime library** (`from spwa import ...`) — identity, db, mail, cron helpers for FastAPI apps
+- **Deployment CLI** (`spwa` binary) — Heroku-style one-liners against arbitrary Linux hosts
+- **Vault** for infrastructure config at `~/.spwa/stacks/*.toml` (plaintext locally; encrypted `spwa export`)
+- **Templates**: `spwa init` clones a lean Vue+FastAPI skeleton; `spwa-todo` reference exercises all capabilities
+- **Anti-clobber deploy** — refuses to overwrite an existing app or reuse a DB another app owns
+- **Migrations runner** — `spwa deploy`/`spwa update` apply `migrations/*.sql` in order, once each
+- **Adoption path** for existing throwback apps: `spwa adopt` in-repo + `spwa deploy --adopt` on live boxes
+
+## What AI should NOT do
+
+- Do NOT put secrets in `spwa.toml` — it is committed to git. All secrets live in the vault (`~/.spwa/stacks/`) and reach the app via systemd `Environment=` lines.
+- Do NOT hardcode SQLite paths or use `sqlite:///...` URLs. spwa supports **postgres** and **mysql** only. `SQLDialect('sqlite')` raises `ValueError`.
+- Do NOT bypass the vault by writing your own stack TOML files. Use `spwa configure <stack> <capability>` so the dialog validates the shape.
+- Do NOT clone github checkouts of `spwa` onto target hosts as a way to install the runtime. The deploy path is `pip install -e /opt/<app>/` which pulls `spwa` via the app's `pyproject.toml` dep. The old throwback `server_setup.py --clone-framework` pattern is gone.
+- Do NOT run `spwa deploy` twice for the same app on the same stack — the second call fails with anti-clobber. Use `spwa update` for subsequent deploys, or `--force` (with typed-name confirmation) to reclaim.
+- Do NOT read `crudapp.conf`. That file belongs to the parked Perl side. spwa reads `spwa.toml` (app-side) and stack TOML from the vault.
+
+## Two entities the CLI manages
+
+1. **App** (`spwa.toml` at repo root) — the current project. Which stack to deploy to; which capabilities it uses.
+2. **Stacks** (`~/.spwa/stacks/<name>.toml`) — global vault of infrastructure configs. One stack can host multiple apps (`[apps]` claim table).
+
+Global commands work anywhere. App commands require `spwa.toml` (walked up from cwd).
+
+## Capability model
+
+Fixed set: **identity**, **db**, **mail**, **cron**. Each stack answers, per capability, *how* it is provided. `spwa configure <stack> <cap>` runs the interactive dialog.
+
+| Capability | Provider dimensions                                              |
+|------------|------------------------------------------------------------------|
+| identity   | `require_verification: bool`, `mail: <mail-cap-name>`             |
+| db         | `engine: postgres|mysql`, `mode: local|remote|managed`, admin creds |
+| mail       | `mode: smtp|local-relay|none`, SMTP creds, `from_addr`            |
+| cron       | `mode: system|user`                                               |
+
+## Stack kinds
+
+The `kind` field names *what kind of host you have* — a provider label, not an implementation choice. All kinds deploy the same way (SSH + rsync + systemd + nginx); the label lets spwa offer provider-specific provisioning helpers where they exist.
+
+- `colo` — a bare Linux host you already own. spwa does no provisioning; you point it at a running box.
+- `docker-sim` — local docker container standing in for a VPS. Used for integration tests.
+- `scaleway`, `ovh`, `digitalocean`, `aws`, `gcp`, `azure` — cloud providers. Today all behave like `colo` at deploy time (you provide a running host). Future work: provider-specific provisioning helpers ("create a droplet", "attach a managed postgres") without leaking Pulumi/Terraform/CLI details into `spwa.toml`.
+
+The provisioning mechanism (Pulumi, Terraform, the provider's own CLI) is an implementation detail, not a user-facing choice.
+
+## Stack file shape (`~/.spwa/stacks/prod.toml`)
+
+```toml
+kind = "digitalocean"   # or colo | docker-sim | scaleway | ovh | aws | gcp | azure
+
+[server]
+ip = "1.2.3.4"
+ssh_port = 22
+ssh_key = "/home/me/.ssh/deploy"
+deploy_user = "root"
+
+[capabilities.identity]
+enabled = true
+require_verification = true
+mail = "mail"
+
+[capabilities.db]
+enabled = true
+engine = "postgres"
+mode = "local"
+host = "localhost"
+port = 5432
+admin_user = "postgres"
+admin_password = ""
+
+[capabilities.mail]
+enabled = true
+mode = "smtp"
+host = "smtp.postmarkapp.com"
+port = 587
+starttls = true
+user = "..."
+password = "..."       # plaintext — vault is trusted
+from_addr = "noreply@example.com"
+
+[capabilities.cron]
+enabled = true
+mode = "user"
+
+[apps.myapp]           # claim table — populated by `spwa deploy`
+deploy_dir = "/opt/myapp"
+domain = "myapp.example.com"
+```
+
+## Project file shape (`spwa.toml`)
+
+```toml
+[app]
+name = "myapp"
+package = "myapp"           # python package (defaults to normalized name)
+domain = ""                 # optional; else stack chooses
+
+[stacks]
+default = "prod"
+dev = "docker-sim"
+
+[capabilities]
+identity = true
+db = true
+mail = true
+cron = false
+```
+
+## CLI reference
+
+| Verb | Purpose |
+|------|---------|
+| `spwa stacks [--all]` | List stacks (kind + configured caps). |
+| `spwa info [<stack>]` | Dump a stack's TOML. Inside a project, no arg = current stack. |
+| `spwa configure <stack> <cap>` | Interactive dialog for a capability on a stack. |
+| `spwa clone <stack> <new-name>` | Copy stack config (drops `[apps]` claims). |
+| `spwa archive <stack>` | Move stack to `~/.spwa/stacks/archived/`. |
+| `spwa export [<stack>] -o out.age` | Bundle stacks into age-encrypted file (`age -p`). |
+| `spwa import <source>` | Load stacks from a `.age` bundle **or** a throwback `~/.throwback/stacks/` dir. |
+| `spwa init [--template URL] [--name N] [--stack S]` | Scaffold Vue+spwa skeleton (defaults to `spwa-skeleton` repo). |
+| `spwa deploy [--stack S] [--adopt] [--force]` | First-time deploy. Anti-clobber. `--force` requires typed-name confirm. |
+| `spwa update` | Push new code + run pending migrations + reload service. |
+| `spwa adopt [--throwback-path P]` | Normalize an existing throwback app repo into a spwa project. |
+
+## Runtime API — spwa Python modules
+
+```
+spwa.auth        Low-level: hash_password, generate_token, generate_salt,
+                extract_bearer_token, make_get_current_user(get_db),
+                check_rate_limit, record_login_failure, clear_login_failures
+spwa.db          make_engine(url=None) -> (engine, SQLDialect)   # reads DATABASE_URL
+                get_db_dependency(engine)                        # FastAPI Depends factory
+                SQLDialect(db_type).now() / .from_unixtime(param)
+                get_row / get_rows / insert_row / update_row / delete_row
+spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
+                       require_verification) -> APIRouter with
+                       POST /login, POST /logout, POST /register, GET /verify_email/{token}
+                get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
+spwa.mail        send(to, subject, body, cfg=None)
+                send_template(to, template_path, vars, cfg=None)
+                render_template(path, vars) -> (subject, body)
+                SmtpConfig dataclass; _config_from_env reads SPWA_SMTP_* env vars
+spwa.cron        parse_crontab(path)              # parses top-level `crontab` file
+                render_crontab(pkg, venv, entries) -> str
+                (invoked at cron time via `python -m spwa.cron _run <pkg> <task>`)
+```
+
+## Env var contract
+
+Systemd sets these on the deployed unit; spwa runtime reads them:
+
+- `DATABASE_URL` — full connection string (`postgresql://user:pw@host:port/name?sslmode=require` for managed pg)
+- `SPWA_APP_NAME` — display name (from `[app].display_name` in `spwa.toml`; falls back to `[app].name`). Use in email subjects, page titles.
+- `SPWA_APP_DOMAIN` — from `[app].domain`. Use to build absolute URLs (`f"https://{SPWA_APP_DOMAIN}/"`).
+- `SPWA_SMTP_HOST`, `SPWA_SMTP_PORT`, `SPWA_SMTP_USER`, `SPWA_SMTP_PASS`, `SPWA_SMTP_FROM`, `SPWA_SMTP_STARTTLS`, `SPWA_SMTP_SSL`
+
+Dev-only capture (do NOT set in production):
+- `SPWA_MAIL_LOG` — path. When set, `spwa.mail.send()` appends each email to this file instead of talking to SMTP. Use this to iterate on templates locally without spamming inboxes.
+- `SPWA_IDENTITY_REQUIRE_VERIFICATION=0` — bypasses email verification for local sign-in.
+
+Apps can define additional env vars in `spwa.toml` under `[app.env]` (not required for the four base capabilities).
+
+## Framework tables (applied by `spwa deploy`)
+
+`_auth`, `_sessions`, `_email_verifications`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+
+## Migrations
+
+- App files in `migrations/*.sql`, sorted lexicographically. Convention: `001-init.sql`, `002-add-widget.sql`, ...
+- `spwa deploy` applies framework schema then all app migrations.
+- `spwa update` applies only migrations whose filename isn't already in `_migrations`.
+- Migrations must be dialect-appropriate for the stack's DB engine (no cross-dialect support in spwa itself).
+
+## Deployment shape (per app, all kinds)
+
+- Rsync source → `/opt/<app>/` (excludes `.git`, `.venv`, `__pycache__`, `node_modules`, `.spwa`, `*.pyc`, `.DS_Store`).
+- Per-app OS user created (`useradd -r`).
+- Venv at `/opt/<app>/.venv`; `pip install -e /opt/<app>/` pulls the app + spwa.
+- systemd unit `<app>.service` runs `uvicorn <package>.main:app --uds /run/<app>/<app>.sock --workers N`.
+- nginx site at `/etc/nginx/sites-available/<app>` proxies to the unix socket. TLS via certbot when `domain` is present.
+- Per-app postgres DB + role (both named after app) — created via `[capabilities.db].admin_user` connection.
+- Sudoers grants app user `systemctl restart <app>` + `systemctl reload nginx` (nopasswd).
+
+## Adopting a live throwback deploy
+
+Small, low-magic flow:
+
+1. In the app repo: `spwa adopt` — reads `crudapp.conf`, writes `spwa.toml`, copies `example/index.html` + `example/js/crud-client.js` from the throwback tree into `static/`, marks `.spwa/migrated-from-throwback`.
+2. If any `~/.throwback/stacks/*.toml` exist locally: `spwa import ~/.throwback/stacks/`. Translates throwback stack shape into spwa shape.
+3. `spwa deploy --adopt` — SSHes to the target, prints throwback-shaped systemd/nginx units it finds, asks for confirmation, then claims the app in the stack's `[apps]` table.
+4. `spwa update` — first spwa-owned deploy: rewrites systemd/nginx to spwa shape, applies any pending migrations, reloads the service.
+
+## Testing patterns
+
+- CLI-level: `spwa configure sim <cap>` against a docker-sim stack, then `spwa deploy --stack sim` in a temp project.
+- Unit-level: `spwa.cli.deploy._anti_clobber(stack, name, app, force)` is directly testable.
+- Runtime: skeleton and spwa-todo apps assemble without a DB connection (SQLAlchemy engine is lazy) — good for CI import smoke.
+
+## What lives where
+
+```
+/Users/clausdahl/prj/misc/spwa/         # this repo
+    src/spwa/                            # runtime library
+        auth.py, db.py, identity.py, mail.py, cron.py
+        cli/                            # deploy tooling
+            main.py     configure.py    deploy.py
+            vault.py    project.py      crypto.py
+            remote.py   probe.py        render.py
+            init.py     adopt.py        migrations.py
+        sql/framework-{postgres,mysql}.sql
+        templates/{systemd,nginx-site,sudoers}.j2
+    docker/                             # local VPS sim (docker-sim stack kind)
+
+/Users/clausdahl/prj/misc/spwa-skeleton/ # cloned by `spwa init`
+/Users/clausdahl/prj/misc/spwa-todo/     # reference sample (identity+db+mail+cron)
+```

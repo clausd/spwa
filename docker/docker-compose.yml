@@ -1,0 +1,40 @@
+# Throwback local test server
+#
+# Simulates a standalone Linux VPS with systemd + sshd + PostgreSQL.
+# The tb CLI talks to it over SSH, just like a real cloud server.
+#
+# Usage:
+#   cd docker
+#   ./setup-test-key.sh           # generate SSH keypair (once)
+#   docker compose up -d --build  # start the server
+#   ssh -i test-key -p 2222 -o StrictHostKeyChecking=no root@localhost  # verify
+#
+# Then from the project root:
+#   tb stack save docker \
+#       --server-ip 127.0.0.1 \
+#       --ssh-port 2222 \
+#       --ssh-key docker/test-key \
+#       --admin-url 'postgresql://postgres:postgres@127.0.0.1:15432/postgres'
+#
+#   tb server setup --stack docker --ssh-pubkey docker/test-key.pub
+#   cd example && tb deploy --stack docker --init-db
+
+services:
+  testserver:
+    build: .
+    ports:
+      - "2222:22"       # SSH
+      - "8080:80"       # HTTP (nginx, after tb server setup)
+      - "8443:443"      # HTTPS
+      - "15432:5432"    # PostgreSQL (for local tb schema commands; avoid conflict with local PG)
+    volumes:
+      - ./test-key.pub:/tmp/test-key.pub:ro
+      # systemd needs cgroup access
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    tmpfs:
+      - /run
+      - /run/lock
+    hostname: throwback-test
+    # Required for systemd inside the container
+    privileged: true
+    restart: unless-stopped
