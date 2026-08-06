@@ -56,8 +56,16 @@ class Collision:
     ours: bool       # true if the stack's [apps] table already claims this app
 
 
-RSYNC_EXCLUDES = (".git/", ".venv/", "__pycache__/", "node_modules/",
-                  "dev.db*", "*.pyc", ".DS_Store", ".spwa/")
+RSYNC_EXCLUDES = (
+    # Dev-only stuff — must not travel to the box
+    ".git/", ".venv/", ".pytest_cache/", "__pycache__/", "node_modules/",
+    "*.pyc", ".DS_Store", ".spwa/", ".claude/", ".github/",
+    "dev.db*", "*.egg-info/",
+    # Persistent runtime state that BELONGS ON THE BOX — never overwrite.
+    # Without these, `rsync --delete` on `spwa update` will clobber whatever
+    # the app has been writing between deploys (user uploads, generated files).
+    "uploads/",
+)
 
 
 def _host_from_stack(stack: dict[str, Any]) -> Host:
