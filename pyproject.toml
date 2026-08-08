@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Simple Python App platform: Vue+FastAPI apps deployable to any Linux host with a Heroku-style CLI."
 requires-python = ">=3.11"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "MPL-2.0" }
+urls = { Homepage = "https://github.com/clausd/spwa", Source = "https://github.com/clausd/spwa" }
 dependencies = [
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.29.0",

@@ -15,7 +15,7 @@ from spwa.cli import vault
 from spwa.cli.project import Project, Capabilities
 
 
-DEFAULT_TEMPLATE = "https://github.com/spwa-platform/spwa-skeleton.git"
+DEFAULT_TEMPLATE = "https://github.com/clausd/spwa-skeleton.git"
 
 
 def cmd_init(template: str | None, name_override: str | None,

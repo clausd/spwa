@@ -5,9 +5,12 @@ Heroku-style one-liners for Vue + FastAPI apps deployed to any Linux host you ca
 ## Install
 
 ```bash
-pip install spwa
-# or from source:
-pip install -e /path/to/spwa
+# From GitHub (not on PyPI yet):
+pip install git+https://github.com/clausd/spwa.git
+
+# Or clone + editable install if you want to hack on spwa itself:
+git clone https://github.com/clausd/spwa.git
+pip install -e ./spwa
 ```
 
 Puts a `spwa` binary on your PATH and exposes `from spwa import ...` for apps.
@@ -47,7 +50,7 @@ Four capabilities apps can opt into (`spwa.toml → [capabilities]`):
 - **mail** — SMTP send + `{{variable}}` templates.
 - **cron** — top-level `crontab` file → scheduled callables in `<pkg>/tasks.py`.
 
-See [spwa-todo](https://github.com/spwa-platform/spwa-todo) for a reference app that uses all four.
+See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 
 ## Design promises
 
@@ -75,3 +78,9 @@ spwa deploy --adopt                     # probes the live server, asks before cl
 ## Status
 
 Early. Everything the CLI implements is here; sharp edges remain. Feedback welcome.
+
+## License
+
+[MPL-2.0](LICENSE) — Mozilla Public License 2.0. File-level weak copyleft:
+modifications to spwa source files must be shared under the same license,
+but you can use spwa in a larger work under any license.
