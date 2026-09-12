@@ -61,6 +61,12 @@ RSYNC_EXCLUDES = (
     ".git/", ".venv/", ".pytest_cache/", "__pycache__/", "node_modules/",
     "*.pyc", ".DS_Store", ".spwa/", ".claude/", ".github/",
     "dev.db*", "*.egg-info/",
+    # Local secrets. Production config arrives as systemd Environment= lines
+    # rendered from the vault, so a .env on the box is never *needed* — but an
+    # app that loads one at import time (the usual dotenv pattern) would let it
+    # supply any variable systemd happens not to set. That fails silently and
+    # looks configured, which is worse than failing loudly.
+    ".env", ".env.*",
     # NOTE: apps declare their own runtime-persistent directories in
     # spwa.toml under [app].persistent_dirs — those get added to this
     # exclude list per-call (see _rsync_excludes_for_project below).
@@ -293,6 +299,39 @@ def _effective_database_url(stack: dict[str, Any], app_name: str) -> str:
     return _per_app_db_url(db, app_name, app_name)
 
 
+def _systemd_escape(value: str) -> str:
+    r"""Escape a value for a double-quoted systemd Environment= line.
+
+    Matters now that arbitrary app secrets flow through here: an API key
+    containing a quote or backslash would otherwise produce a unit file that
+    fails to parse, or worse, silently truncates the secret. Newlines are
+    stripped because Environment= is single-line by definition."""
+    return (str(value)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", " ")
+            .replace("\r", ""))
+
+
+def _app_env(project: project_mod.Project, stack: dict[str, Any], app_name: str) -> dict[str, str]:
+    """App-declared environment: non-secret defaults from spwa.toml's [app.env],
+    overridden by [apps.<name>.env] in the stack vault.
+
+    The split is the point — spwa.toml is committed, so secrets live only in the
+    vault, and the vault always wins on a key collision."""
+    merged: dict[str, str] = dict(project.env)
+    vault_env = stack.get("apps", {}).get(app_name, {}).get("env", {}) or {}
+    for key, value in vault_env.items():
+        merged[key] = "" if value is None else str(value)
+    return merged
+
+
+# Framework-owned regardless of what an app asks for. These say *which app
+# this is* — letting one borrow another's name or database would be a
+# confusing failure at best and a data leak at worst.
+IDENTITY_ENV = ("SPWA_APP_NAME", "SPWA_APP_DOMAIN", "DATABASE_URL")
+
+
 def _service_env(project: project_mod.Project, stack: dict[str, Any], app_name: str) -> dict[str, str]:
     env: dict[str, str] = {
         "SPWA_APP_NAME": project.display_name or project.name,
@@ -300,6 +339,9 @@ def _service_env(project: project_mod.Project, stack: dict[str, Any], app_name: 
     }
     if project.capabilities.db:
         env["DATABASE_URL"] = _effective_database_url(stack, app_name)
+    identity = stack.get("capabilities", {}).get("identity", {})
+    if project.capabilities.identity and identity.get("password_algo"):
+        env["SPWA_IDENTITY_PASSWORD_ALGO"] = str(identity["password_algo"])
     mail = stack.get("capabilities", {}).get("mail", {})
     if project.capabilities.mail and mail.get("mode") == "smtp":
         env["SPWA_SMTP_HOST"] = mail.get("host", "")
@@ -309,6 +351,18 @@ def _service_env(project: project_mod.Project, stack: dict[str, Any], app_name: 
         env["SPWA_SMTP_FROM"] = mail.get("from_addr", "")
         env["SPWA_SMTP_STARTTLS"] = "1" if mail.get("starttls") else "0"
         env["SPWA_SMTP_SSL"] = "1" if mail.get("ssl") else "0"
+
+    # App-declared vars are applied last, so an app can override how a shared
+    # capability is configured for it — most usefully its own sender address
+    # and SMTP credentials, since several apps on one stack should not all
+    # send mail as each other.
+    #
+    # What it cannot override is IDENTITY_ENV: which app it is, and which
+    # database it owns. Those stay the framework's to decide.
+    for key, value in _app_env(project, stack, app_name).items():
+        if key in IDENTITY_ENV:
+            continue
+        env[key] = value
     return env
 
 
@@ -318,7 +372,9 @@ def _render_configs(project: project_mod.Project, stack: dict[str, Any],
     deploy_dir = _effective_deploy_dir(stack, app_name)
     system_user = _effective_user(stack, app_name)
     socket_path = f"/run/{app_name}/{app_name}.sock"
-    env_lines = "\n".join(f'Environment="{k}={v}"' for k, v in service_env.items())
+    env_lines = "\n".join(
+        f'Environment="{k}={_systemd_escape(v)}"' for k, v in service_env.items()
+    )
     vars_ = {
         "app_name": app_name,
         "system_user": system_user,
@@ -385,6 +441,10 @@ def _install_tls_cert(host: Host, stack: dict[str, Any], app_name: str,
 
     - `origin-cert`  — Cloudflare/etc origin cert. spwa scp's the cert files
       to /etc/ssl/spwa/<app>.{crt,key} and returns those paths.
+    - `host-cert`    — a cert already installed on the host, at paths the
+      stack names. spwa copies nothing and only checks it is there. This is
+      what a wildcard shared by several apps wants: origin-cert would put a
+      duplicate under each app name, turning one rotation into n redeploys.
     - `letsencrypt`  — cert already managed by certbot on the host at the
       standard /etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem paths.
       spwa touches nothing; just returns the paths.
@@ -412,6 +472,22 @@ def _install_tls_cert(host: Host, stack: dict[str, Any], app_name: str,
         ssh_run(host, f"mv /tmp/{app_name}.crt {remote_cert} && chmod 644 {remote_cert}")
         ssh_run(host, f"mv /tmp/{app_name}.key {remote_key} && chmod 600 {remote_key}")
         return remote_cert, remote_key
+    if mode == "host-cert":
+        cert = tls_cfg.get("cert")
+        key = tls_cfg.get("key")
+        if not cert or not key:
+            raise click.ClickException(
+                "tls.mode is 'host-cert' but cert/key paths are missing."
+            )
+        for path in (cert, key):
+            if ssh_run(host, f"test -f {path}", check=False).returncode != 0:
+                raise click.ClickException(
+                    f"tls.mode is 'host-cert' but {path} is not on {host.address}. "
+                    f"Install the certificate there first, or use 'origin-cert' "
+                    f"to have spwa upload it."
+                )
+        return cert, key
+
     if mode == "letsencrypt":
         if not domain:
             raise click.ClickException(

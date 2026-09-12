@@ -56,8 +56,10 @@ def render_crontab(app_pkg: str, app_venv: str, entries: list[tuple[str, str]],
         # cron.d supports KEY=VALUE at the top of the file. Values MUST NOT be
         # shell-quoted — cron does no expansion. Values with spaces or special
         # chars just work as-is (the whole line is one env pair).
+        # Newlines are the one exception: an embedded newline would inject a
+        # second directive, so it gets flattened rather than passed through.
         for k, v in env.items():
-            lines.append(f"{k}={v}")
+            lines.append(f"{k}={str(v).replace(chr(13), '').replace(chr(10), ' ')}")
         lines.append("")
     lines.append("# schedule            user       command")
     for schedule, task_name in entries:

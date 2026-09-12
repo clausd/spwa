@@ -15,9 +15,11 @@ Provides:
     POST   /logout                → {ok: 1}
     POST   /register              → {ok, message}  (201; sends verification email)
     GET    /verify_email/{token}  → {ok, message}
+    POST   /magic/request         → {ok, message}  (202; always, sends sign-in link)
+    POST   /magic/consume         → {token, expires}
 
 Depends on framework tables (_auth, _sessions, _email_verifications,
-_login_attempts) — applied by `spwa deploy` before app migrations.
+_magic_links, _login_attempts) — applied by `spwa deploy` before app migrations.
 """
 from __future__ import annotations
 
@@ -37,12 +39,18 @@ from spwa import mail
 from spwa.auth import (
     check_rate_limit,
     clear_login_failures,
+    configured_password_algo,
+    consume_magic_link,
+    create_magic_link,
     extract_bearer_token,
     generate_salt,
     generate_token,
     hash_password,
     make_get_current_user,
+    normalize_email,
     record_login_failure,
+    upgrade_password_hash,
+    verify_password,
 )
 from spwa.db import SQLDialect, get_row
 
@@ -51,8 +59,11 @@ def router(get_db, dialect: SQLDialect, *,
            app_name: str = "spwa app",
            app_url: str = "",
            email_template: str | Path | None = None,
+           magic_template: str | Path | None = None,
+           magic_link_ttl: int = 900,
            require_verification: bool = True) -> APIRouter:
-    """Build a router with /login, /logout, /register, /verify_email/{token}."""
+    """Build a router with /login, /logout, /register, /verify_email/{token},
+    and — when magic_template is supplied — /magic/request and /magic/consume."""
     r = APIRouter(tags=["identity"])
 
     def _err(msg: str, status: int = 400) -> JSONResponse:
@@ -75,8 +86,7 @@ def router(get_db, dialect: SQLDialect, *,
             return _err(rate_msg, 429)
 
         user = get_row(db, "_auth", {"username": username})
-        salt = user["password_salt"] if user else "0" * 32
-        ok = user is not None and hash_password(salt, password) == user["password_hash"]
+        ok = user is not None and verify_password(password, user)
 
         if not ok:
             record_login_failure(db, username)
@@ -86,6 +96,10 @@ def router(get_db, dialect: SQLDialect, *,
 
         if require_verification and not user.get("email_verified"):
             return _err("Please verify your email before logging in", 403)
+
+        # Only moment the plaintext exists — migrate the hash if the row is
+        # behind the configured algorithm. Invisible to the user, no reset.
+        upgrade_password_hash(db, user, password)
 
         token = generate_token()
         expires = int(time.time()) + 86400 * 7
@@ -129,14 +143,17 @@ def router(get_db, dialect: SQLDialect, *,
             return _err("Email already registered", 409)
 
         salt = generate_salt()
+        algo = configured_password_algo()
         db.execute(
             text("""
                 INSERT INTO _auth
-                    (username, password_salt, password_hash, access_rules, email, email_verified)
-                VALUES (:username, :salt, :hash, '{}', :email, 0)
+                    (username, password_salt, password_hash, password_algo,
+                     access_rules, email, email_verified)
+                VALUES (:username, :salt, :hash, :algo, '{}', :email, 0)
             """),
             {"username": username, "salt": salt,
-             "hash": hash_password(salt, password), "email": email},
+             "hash": hash_password(salt, password, algo), "algo": algo,
+             "email": email},
         )
         user_id = db.execute(
             text("SELECT id FROM _auth WHERE username = :u"), {"u": username}
@@ -194,6 +211,89 @@ def router(get_db, dialect: SQLDialect, *,
         db.execute(text("DELETE FROM _email_verifications WHERE token = :token"),
                    {"token": token})
         return {"ok": 1, "message": "Email verified. You can now log in."}
+
+    # ── Magic links ──────────────────────────────────────────────────────────
+    # Only mounted when the app supplies a template; without one there would be
+    # no way to deliver the link, and a silently-dead endpoint is worse than none.
+
+    if magic_template:
+
+        @r.post("/magic/request", status_code=202)
+        async def magic_request(request: Request, db: Connection = Depends(get_db)):
+            try:
+                body = await request.json()
+            except Exception:
+                return _err("POST with JSON body required", 400)
+
+            email = normalize_email(body.get("email") or "")
+
+            # Rate-limit on the email address, reusing the same backoff table
+            # as /login. Keyed with a prefix so a magic-link flood can't lock
+            # someone out of password login, and vice versa.
+            rate_key = f"magic:{email}"
+            rate_msg = check_rate_limit(db, rate_key)
+            if rate_msg:
+                return _err(rate_msg, 429)
+
+            # Always answer 202 with the same body, whether or not the address
+            # is known — otherwise this endpoint becomes an account oracle.
+            accepted = JSONResponse(
+                {"ok": 1, "message": "If that address exists, a sign-in link is on its way."},
+                status_code=202,
+            )
+
+            try:
+                token = create_magic_link(db, dialect, email, ttl=magic_link_ttl)
+            except ValueError:
+                return accepted   # malformed address: still no signal to the caller
+
+            record_login_failure(db, rate_key)
+
+            base_url = (
+                app_url
+                or request.headers.get("origin")
+                or f"http://{request.headers.get('host', 'localhost')}"
+            )
+            magic_url = f"{base_url}/?magic={token}"
+
+            try:
+                await asyncio.to_thread(
+                    mail.send_template, email, magic_template,
+                    {"email": email, "app_name": app_name, "magic_url": magic_url,
+                     "minutes": str(magic_link_ttl // 60)},
+                )
+            except Exception as exc:
+                print(f"warning: magic link email failed: {exc}")
+
+            return accepted
+
+        @r.post("/magic/consume")
+        async def magic_consume(request: Request, db: Connection = Depends(get_db)):
+            try:
+                body = await request.json()
+            except Exception:
+                return _err("POST with JSON body required", 400)
+
+            token = (body.get("token") or "").strip()
+            if not token:
+                return _err("token is required", 400)
+
+            user = consume_magic_link(db, dialect, token)
+            if not user:
+                return _err("Invalid or expired sign-in link", 400)
+
+            clear_login_failures(db, f"magic:{user['email']}")
+
+            session = generate_token()
+            expires = int(time.time()) + 86400 * 7
+            db.execute(
+                text(f"""
+                    INSERT INTO _sessions (token, user_id, expires_at)
+                    VALUES (:token, :user_id, {dialect.from_unixtime(':expires')})
+                """),
+                {"token": session, "user_id": user["id"], "expires": expires},
+            )
+            return {"token": session, "expires": expires}
 
     return r
 

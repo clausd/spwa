@@ -34,7 +34,7 @@ Fixed set: **identity**, **db**, **mail**, **cron**. Each stack answers, per cap
 
 | Capability | Provider dimensions                                              |
 |------------|------------------------------------------------------------------|
-| identity   | `require_verification: bool`, `mail: <mail-cap-name>`             |
+| identity   | `require_verification: bool`, `mail: <mail-cap-name>`, `password_algo: sha256\|argon2id` |
 | db         | `engine: postgres|mysql`, `mode: local|remote|managed`, admin creds |
 | mail       | `mode: smtp|local-relay|none`, SMTP creds, `from_addr`            |
 | cron       | `mode: system|user`                                               |
@@ -131,16 +131,23 @@ cron = false
 ## Runtime API — spwa Python modules
 
 ```
-spwa.auth        Low-level: hash_password, generate_token, generate_salt,
+spwa.auth        Low-level: hash_password(salt, pw, algo), verify_password(pw, row),
+                upgrade_password_hash(conn, row, pw), configured_password_algo(),
+                generate_token, generate_salt, normalize_email,
                 extract_bearer_token, make_get_current_user(get_db),
-                check_rate_limit, record_login_failure, clear_login_failures
+                check_rate_limit, record_login_failure, clear_login_failures,
+                create_magic_link(conn, dialect, email, *, ttl, purpose),
+                consume_magic_link(conn, dialect, token, *, purpose) -> row | None
 spwa.db          make_engine(url=None) -> (engine, SQLDialect)   # reads DATABASE_URL
                 get_db_dependency(engine)                        # FastAPI Depends factory
                 SQLDialect(db_type).now() / .from_unixtime(param)
                 get_row / get_rows / insert_row / update_row / delete_row
 spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
-                       require_verification) -> APIRouter with
+                       magic_template, magic_link_ttl, require_verification) -> APIRouter with
                        POST /login, POST /logout, POST /register, GET /verify_email/{token}
+                       + POST /magic/request, POST /magic/consume  (only when
+                         magic_template is given — no template, no delivery, so
+                         the routes are not mounted at all)
                 get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
 spwa.mail        send(to, subject, body, cfg=None)
                 send_template(to, template_path, vars, cfg=None)
@@ -164,11 +171,34 @@ Dev-only capture (do NOT set in production):
 - `SPWA_MAIL_LOG` — path. When set, `spwa.mail.send()` appends each email to this file instead of talking to SMTP. Use this to iterate on templates locally without spamming inboxes.
 - `SPWA_IDENTITY_REQUIRE_VERIFICATION=0` — bypasses email verification for local sign-in.
 
-Apps can define additional env vars in `spwa.toml` under `[app.env]` (not required for the four base capabilities).
+Optional, opt-in:
+- `SPWA_IDENTITY_PASSWORD_ALGO` — `sha256` (default, Perl-compatible) or `argon2id`. Set from `[capabilities.identity] password_algo` in the stack. Verification always dispatches on the *row's* `_auth.password_algo`, so a table can hold a mix; a row is re-hashed to the configured algorithm on its next successful login. `argon2id` requires `pip install 'spwa[argon2]'` and fails loudly at startup if missing — it never silently falls back.
+
+### App-declared env vars
+
+Apps can define additional env vars in two places, merged at deploy time:
+
+- `[app.env]` in `spwa.toml` — **committed, so non-secret defaults only**.
+- `[apps.<app-name>.env]` in `~/.spwa/stacks/<stack>.toml` — secrets. **Wins on key collision.**
+
+```toml
+# spwa.toml (committed)
+[app.env]
+API_BASE = "https://api.example.com"
+MAX_UPLOAD_MB = 25
+
+# ~/.spwa/stacks/prod.toml (never committed, chmod 0600)
+[apps.myapp.env]
+SLACK_SIGNING_SECRET = "…"
+```
+
+Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPWA_` — those are framework-owned and always win regardless. Values reach the app as systemd `Environment=` lines and are re-emitted into `/etc/cron.d/<app>`, so cron tasks see them too.
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+
+Note: framework SQL runs on **first deploy only** — `spwa update` applies just pending app migrations. Columns added to framework tables after an app was deployed therefore need an `ALTER TABLE … IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). A wholly new framework *table* will not reach an already-deployed app; add it via that app's own migration.
 
 ## Migrations
 

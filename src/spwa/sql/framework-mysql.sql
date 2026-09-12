@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS _auth (
     username       VARCHAR(255) UNIQUE NOT NULL,
     password_salt  TEXT NOT NULL,
     password_hash  TEXT NOT NULL,
+    -- Which algorithm produced password_hash. Defaults to the Perl-compatible
+    -- scheme so existing rows keep working untouched; verification always
+    -- dispatches on this column, never on the configured algorithm.
+    password_algo  VARCHAR(32) NOT NULL DEFAULT 'sha256',
     access_rules   TEXT NOT NULL,
     email          VARCHAR(255) UNIQUE,
     email_verified INT NOT NULL DEFAULT 0,
@@ -33,6 +37,21 @@ CREATE TABLE IF NOT EXISTS _email_verifications (
     FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
     INDEX idx_email_verif_token (token),
     INDEX idx_email_verif_user (user_id)
+) ENGINE=InnoDB;
+
+-- Single-use, short-lived links for passwordless sign-in. A row may exist
+-- before the _auth row does: consuming a link for an unknown email creates
+-- the account (see auth.consume_magic_link).
+CREATE TABLE IF NOT EXISTS _magic_links (
+    token       VARCHAR(255) PRIMARY KEY,
+    email       VARCHAR(255) NOT NULL,
+    user_id     INT,
+    purpose     VARCHAR(32) NOT NULL DEFAULT 'login',
+    expires_at  TIMESTAMP NOT NULL,
+    consumed_at TIMESTAMP NULL DEFAULT NULL,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
+    INDEX idx_magic_email (email, created_at)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS _login_attempts (

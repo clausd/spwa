@@ -71,7 +71,17 @@ def _identity(current: dict) -> dict:
         "Which mail capability provides delivery?",
         default=current.get("mail") or "mail",
     )
-    return {"require_verification": require_verify, "mail": mail_ref}
+    click.echo("Password hashing:")
+    click.echo("  sha256     default; interchangeable with the Perl CrudApp backend")
+    click.echo("  argon2id   stronger; needs `pip install 'spwa[argon2]'` on the host.")
+    click.echo("             Existing passwords keep working and migrate on next login.")
+    password_algo = click.prompt(
+        "password_algo",
+        type=click.Choice(["sha256", "argon2id"]),
+        default=current.get("password_algo", "sha256"),
+    )
+    return {"require_verification": require_verify, "mail": mail_ref,
+            "password_algo": password_algo}
 
 
 # ── db ───────────────────────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 """spwa project — the per-app config in `spwa.toml` at the repo root."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ class Project:
     package: str = ""
     capabilities: Capabilities = field(default_factory=Capabilities)
     persistent_dirs: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)   # non-secret defaults; vault overrides
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -81,8 +83,37 @@ def _load(path: Path) -> Project:
             cron=bool(caps.get("cron", False)),
         ),
         persistent_dirs=persistent,
+        env=_clean_env(app.get("env", {}) or {}),
         raw=data,
     )
+
+
+# Reserved for the framework — an app must not shadow these, or it would be
+# silently overriding its own DATABASE_URL or SMTP credentials.
+RESERVED_ENV = ("DATABASE_URL",)
+RESERVED_ENV_PREFIX = "SPWA_"
+
+
+def _clean_env(env: dict[str, Any]) -> dict[str, str]:
+    """Validate [app.env]: shell-safe UPPER_SNAKE names, scalar values, no
+    framework-owned keys. Values here are committed, so secrets belong in the
+    stack vault under [apps.<name>.env] instead."""
+    cleaned: dict[str, str] = {}
+    for key, value in env.items():
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise click.ClickException(
+                f"[app.env] key {key!r} must be UPPER_SNAKE_CASE (letters, digits, underscore)"
+            )
+        if key in RESERVED_ENV or key.startswith(RESERVED_ENV_PREFIX):
+            raise click.ClickException(
+                f"[app.env] key {key!r} is reserved by spwa — the framework sets it for you"
+            )
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise click.ClickException(
+                f"[app.env] value for {key!r} must be a string or number"
+            )
+        cleaned[key] = str(value)
+    return cleaned
 
 
 def _clean_persistent(p: str) -> str:
@@ -131,6 +162,8 @@ def save_project(project: Project) -> Path:
     if project.persistent_dirs:
         # Strip trailing / for the pretty round-trip; _clean_persistent adds it back on load.
         data["app"]["persistent_dirs"] = [p.rstrip("/") for p in project.persistent_dirs]
+    if project.env:
+        data["app"]["env"] = dict(project.env)
 
     path = project.root / PROJECT_FILE
     path.write_text(
