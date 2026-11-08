@@ -2,8 +2,8 @@
 
 Anti-clobber has two layers:
 
-  1. Claim check — is this app already listed in the stack's `[apps]` table?
-     If so, the user probably wants `spwa update`, not `spwa deploy`.
+  1. Claim check — does the stack's `[apps]` table record a deploy of this
+     app? If so, the user probably wants `spwa update`, not `spwa deploy`.
 
   2. Resource probe — does the target host have systemd/nginx/DB/user
      resources matching this app name that we don't claim? If so, we would
@@ -137,11 +137,11 @@ def probe_collisions(host: Host, stack: dict[str, Any], app_name: str,
 
     Returns a Collision for each real-world thing found (deploy dir, systemd
     unit, nginx site, unix user, database, role). Each carries `ours=True` if
-    the stack's `[apps]` table already claims this app — meaning the finding
-    is expected, not hostile.
+    the stack's `[apps]` table records a deploy of this app — meaning the
+    finding is expected, not hostile. Settings alone don't claim anything.
     """
     findings: list[Collision] = []
-    claimed = app_name in stack.get("apps", {})
+    claimed = _is_deployed(stack, app_name)
 
     # Deploy directory candidates: /opt/<app> (spwa canonical) and /var/www/<app>
     # (common alternative). Only flag if non-empty.
@@ -227,15 +227,16 @@ def _anti_clobber(host: Host, stack: dict[str, Any], stack_name: str,
                   force: bool) -> None:
     """Enforce both anti-clobber layers.
 
-    Layer 1 (claim table): if `[apps].<name>` exists in the stack file, the
-    caller probably wants `spwa update`, not `spwa deploy`.
+    Layer 1 (claim table): if `[apps].<name>` records a deploy, the caller
+    probably wants `spwa update`, not `spwa deploy`. An entry holding only
+    settings (tls, env) is not a claim — writing those before the first
+    deploy is the natural order.
     Layer 2 (resource probe): SSH-inspect the target for real resources; any
     hostile finding (matching name but not in the claim table) triggers refuse.
 
     --force skips both, but requires typing the exact app name to confirm.
     """
-    apps = stack.get("apps", {})
-    claim_conflict = app_name in apps
+    claim_conflict = _is_deployed(stack, app_name)
 
     ssh_preflight(host)   # fail loudly if SSH itself is broken
     click.echo(f"Probing {host.target} for existing resources…", err=True)
@@ -268,6 +269,24 @@ def _anti_clobber(host: Host, stack: dict[str, Any], stack_name: str,
     typed = click.prompt(f"type the app name ({app_name}) to confirm")
     if typed != app_name:
         raise click.ClickException("confirmation failed — aborted.")
+
+
+def _is_deployed(stack: dict[str, Any], app_name: str) -> bool:
+    """A finished deploy (or adopt) is what writes `deploy_dir`; tls/env
+    blocks alone are settings waiting for one."""
+    return "deploy_dir" in stack.get("apps", {}).get(app_name, {})
+
+
+def _record_deploy(stack_name: str, app_name: str, deploy_dir: str, domain: str) -> None:
+    """Note a finished deploy in the vault, keeping everything else the app's
+    entry holds. Re-reads the file rather than saving the copy loaded at the
+    start: a deploy takes minutes, and tls/env blocks written meanwhile must
+    survive too."""
+    stack = vault.load_stack(stack_name)
+    entry = stack.setdefault("apps", {}).setdefault(app_name, {})
+    entry["deploy_dir"] = deploy_dir
+    entry["domain"] = domain
+    vault.save_stack(stack_name, stack)
 
 
 def _deploy_dir(app_name: str) -> str:
@@ -435,6 +454,35 @@ def _install_crontab(host: Host, project: project_mod.Project,
         Path(local_cron).unlink(missing_ok=True)
 
 
+TLS_MODES = ("origin-cert", "host-cert", "letsencrypt")
+
+
+def _tls_config(stack: dict[str, Any], app_name: str) -> dict[str, Any]:
+    app_tls = stack.get("apps", {}).get(app_name, {}).get("tls")
+    return app_tls if app_tls else stack.get("server", {}).get("tls", {})
+
+
+def _refuse_to_drop_tls(host: Host, stack: dict[str, Any], app_name: str) -> None:
+    """Stop before rendering an HTTP-only site over a live HTTPS one.
+
+    With no tls block the nginx site gets no 443 server, so the domain falls
+    through to whichever site is the default on 443 — another app's cert, which
+    Cloudflare answers with a 526. That has only ever meant a lost tls block,
+    so ask rather than guess. Removing the site file on the host is the way to
+    go HTTP-only on purpose.
+    """
+    if _tls_config(stack, app_name).get("mode") in TLS_MODES:
+        return
+    site = f"/etc/nginx/sites-available/{app_name}"
+    if ssh_run(host, f"grep -qs ssl_certificate {site}", check=False).returncode == 0:
+        raise click.ClickException(
+            f"{app_name} is served over HTTPS now, but the stack has no tls setting for it,\n"
+            f"so this would turn HTTPS off. Add an [apps.{app_name}.tls] block to the stack\n"
+            f"file (see `ssl_certificate` in {site} on the host for the paths in use).\n"
+            f"To go HTTP-only on purpose, remove {site} on the host first."
+        )
+
+
 def _install_tls_cert(host: Host, stack: dict[str, Any], app_name: str,
                       domain: str) -> tuple[str, str]:
     """Return (cert_path, key_path) that nginx should point at. Modes:
@@ -454,8 +502,7 @@ def _install_tls_cert(host: Host, stack: dict[str, Any], app_name: str,
     Necessary when one stack hosts an app on Cloudflare origin cert AND
     another app on Let's Encrypt.
     """
-    app_tls = stack.get("apps", {}).get(app_name, {}).get("tls")
-    tls_cfg = app_tls if app_tls else stack.get("server", {}).get("tls", {})
+    tls_cfg = _tls_config(stack, app_name)
     mode = tls_cfg.get("mode")
     if mode == "origin-cert":
         cert_local = tls_cfg.get("cert")
@@ -729,7 +776,11 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
                              check=False)
         if nginx_body.returncode == 0 and "/etc/letsencrypt/live/" in nginx_body.stdout:
             adopted_entry["tls"] = {"mode": "letsencrypt"}
-        stack.setdefault("apps", {})[app_name] = adopted_entry
+        # Keep settings already in the entry (env, a tls block the user wrote).
+        entry = stack.setdefault("apps", {}).setdefault(app_name, {})
+        if "tls" in entry:
+            adopted_entry.pop("tls", None)
+        entry.update(adopted_entry)
         vault.save_stack(stack_name, stack)
         click.echo(f"claimed '{app_name}' on stack '{stack_name}'.")
         click.echo(f"  system_user:  {adopted_entry.get('system_user') or '(unknown — spwa will default to app name)'}")
@@ -739,6 +790,7 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
         return
 
     _anti_clobber(host, stack, stack_name, app_name, project, force)
+    _refuse_to_drop_tls(host, stack, app_name)
 
     deploy_dir = _effective_deploy_dir(stack, app_name)
     system_user = _effective_user(stack, app_name)
@@ -816,11 +868,7 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
     click.echo("10. Installing cron drop-in (if declared)…")
     _install_crontab(host, project, stack, app_name, service_env)
 
-    stack.setdefault("apps", {})[app_name] = {
-        "deploy_dir": deploy_dir,
-        "domain": domain,
-    }
-    vault.save_stack(stack_name, stack)
+    _record_deploy(stack_name, app_name, deploy_dir, domain)
 
     scheme = "https" if tls_cert else "http"
     click.echo("")
@@ -832,11 +880,12 @@ def cmd_update(stack_override: str | None = None) -> None:
     stack_name = _resolve_stack_name(project, stack_override)
     stack = vault.load_stack(stack_name)
     app_name = project.name
-    if app_name not in stack.get("apps", {}):
+    if not _is_deployed(stack, app_name):
         raise click.ClickException(
-            f"stack '{stack_name}' has no app '{app_name}'. Run `spwa deploy` first."
+            f"stack '{stack_name}' has no deploy of '{app_name}'. Run `spwa deploy` first."
         )
     host = _host_from_stack(stack)
+    _refuse_to_drop_tls(host, stack, app_name)
     deploy_dir = _effective_deploy_dir(stack, app_name)
     system_user = _effective_user(stack, app_name)
 
