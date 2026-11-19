@@ -293,6 +293,22 @@ def make_get_current_user(get_db):
     return get_current_user
 
 
+def make_require_session(get_current_user):
+    """
+    Wrap get_current_user into a dependency that refuses API tokens (403).
+
+    For routes an agent must never reach however its token is scoped:
+    deleting an account or a user's content, and managing tokens themselves.
+    Deletion is something a person does while signed in, not an API call.
+    """
+    def require_session(user: dict = Depends(get_current_user)) -> dict:
+        if user["_token"]["kind"] != "session":
+            raise HTTPException(status_code=403, detail="Sign in to do this; API tokens can't")
+        return user
+
+    return require_session
+
+
 # ── Rate limiting (mirrors Perl _check/_record/_clear_login_failures) ─────────
 
 def check_rate_limit(conn: Connection, username: str) -> str | None:

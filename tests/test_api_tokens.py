@@ -77,6 +77,10 @@ def client(engine):
     def make_thing(user=Depends(get_current_user)):
         return {"ok": 1}
 
+    @app.delete("/account")
+    def delete_account(user=Depends(auth.make_require_session(get_current_user))):
+        return {"ok": 1}
+
     return TestClient(app)
 
 
@@ -167,6 +171,14 @@ def test_api_token_cannot_manage_tokens(engine, client):
     pat = client.post("/api-tokens", json={"name": "a"}, headers=bearer(session)).json()["token"]
     assert client.get("/api-tokens", headers=bearer(pat)).status_code == 403
     assert client.post("/api-tokens", json={"name": "b"}, headers=bearer(pat)).status_code == 403
+
+
+def test_write_token_still_cannot_delete(engine, client):
+    """Deletion is done by a signed-in person, whatever the token's scope."""
+    _, session = _user(engine)
+    pat = client.post("/api-tokens", json={"name": "rw"}, headers=bearer(session)).json()["token"]
+    assert client.delete("/account", headers=bearer(pat)).status_code == 403
+    assert client.delete("/account", headers=bearer(session)).status_code == 200
 
 
 def test_unknown_pat_is_401(client):

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Connection
 
@@ -30,6 +30,7 @@ from spwa.auth import (
     create_api_token,
     list_api_tokens,
     make_get_current_user,
+    make_require_session,
     revoke_api_token,
 )
 from spwa.db import SQLDialect
@@ -41,15 +42,10 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
     """Build the /api-tokens router. max_ttl_days, when set, caps how long a
     token may live and makes an expiry mandatory."""
     r = APIRouter(tags=["api-tokens"])
-    get_current_user = make_get_current_user(get_db)
+    session_user = make_require_session(make_get_current_user(get_db))
 
     def _err(msg: str, status: int = 400) -> JSONResponse:
         return JSONResponse({"error": msg}, status_code=status)
-
-    def session_user(user: dict = Depends(get_current_user)) -> dict:
-        if user["_token"]["kind"] != "session":
-            raise HTTPException(status_code=403, detail="Sign in to manage API tokens")
-        return user
 
     @r.get("/api-tokens")
     async def list_tokens(user: dict = Depends(session_user),

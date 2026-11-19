@@ -156,6 +156,9 @@ spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
                     # Row gets "_token": {"kind": "session"} or
                     # {"kind": "api_token", "id", "scope": "read"|"write"}.
                     # read-scoped tokens get 403 on anything but GET/HEAD/OPTIONS.
+spwa.auth.make_require_session(get_current_user) -> dependency that 403s API tokens.
+                    Use it on every route that deletes an account or user content:
+                    deletion is done by a signed-in person, never through an API token.
 spwa.tokens      router(get_db, dialect, *, max_ttl_days=None) -> APIRouter with
                        GET /api-tokens, POST /api-tokens {name, scope?, expires_in_days?}
                        → {id, token, …} (token shown once), DELETE /api-tokens/{id}.
