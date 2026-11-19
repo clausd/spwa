@@ -18,8 +18,8 @@ CREATE TABLE IF NOT EXISTS _auth (
 );
 
 -- Additive upgrade for databases created before password_algo existed.
--- Framework SQL only runs on first deploy, so this is what carries the
--- column onto an already-deployed app when its spwa is updated.
+-- CREATE TABLE IF NOT EXISTS leaves an existing table alone, so this is what
+-- carries the column onto an already-deployed app when its spwa is updated.
 ALTER TABLE _auth ADD COLUMN IF NOT EXISTS password_algo TEXT NOT NULL DEFAULT 'sha256';
 
 CREATE TABLE IF NOT EXISTS _sessions (
@@ -55,6 +55,22 @@ CREATE TABLE IF NOT EXISTS _magic_links (
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_magic_email ON _magic_links (email, created_at DESC);
+
+-- Long-lived personal API tokens a user hands to an agent or script. Only the
+-- SHA-256 of the token is stored; the token itself is shown once, at creation.
+-- scope is 'read' (safe HTTP methods only) or 'write' (everything).
+CREATE TABLE IF NOT EXISTS _api_tokens (
+    id           SERIAL PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES _auth(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    token_hash   TEXT UNIQUE NOT NULL,
+    prefix       TEXT NOT NULL,
+    scope        TEXT NOT NULL DEFAULT 'write',
+    expires_at   TIMESTAMP,
+    last_used_at TIMESTAMP,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON _api_tokens(user_id);
 
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     TEXT PRIMARY KEY,

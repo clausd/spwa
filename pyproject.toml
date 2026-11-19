@@ -22,7 +22,7 @@ mysql = ["pymysql>=1.1"]
 # host needs no C toolchain; identity fails loudly at startup if
 # SPWA_IDENTITY_PASSWORD_ALGO=argon2id is set without it.
 argon2 = ["argon2-cffi>=23.1"]
-test = ["pytest>=8.0", "requests>=2.31"]
+test = ["pytest>=8.0", "requests>=2.31", "httpx>=0.27"]
 test-postgres = ["pgserver"]
 
 [project.scripts]

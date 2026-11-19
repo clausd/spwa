@@ -11,7 +11,7 @@ import re
 import time
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
@@ -135,20 +135,144 @@ def extract_bearer_token(authorization: str | None) -> str | None:
     return None
 
 
+# ── Personal API tokens ──────────────────────────────────────────────────────
+# Long-lived tokens for agents and scripts. Unlike session tokens they are
+# stored hashed: they live for months and get pasted into config files, so a
+# leaked database must not hand them out. The recognisable prefix lets secret
+# scanners spot one committed by mistake, and lets get_current_user tell the
+# two kinds apart without a second lookup.
+
+API_TOKEN_PREFIX = "spwa_pat_"
+API_TOKEN_SCOPES = ("read", "write")
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+def hash_api_token(token: str) -> str:
+    """SHA-256 of the full token. No salt needed: the token is 256 random bits."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def api_token_prefix(token: str) -> str:
+    """The non-secret leading part shown in token lists, e.g. 'spwa_pat_1a2b3c4d'."""
+    return token[:len(API_TOKEN_PREFIX) + 8]
+
+
+def create_api_token(conn: Connection, dialect, user_id: int, name: str, *,
+                     scope: str = "write", ttl: int | None = None) -> tuple[str, int]:
+    """
+    Mint a token for user_id and return (raw_token, row_id).
+
+    The raw token is not stored anywhere — show it to the user once.
+    ttl is in seconds; None means the token never expires.
+    """
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("A token needs a name")
+    if scope not in API_TOKEN_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(API_TOKEN_SCOPES)}")
+
+    token = API_TOKEN_PREFIX + generate_token()
+    expires = dialect.from_unixtime(":exp") if ttl else "NULL"
+    conn.execute(
+        text(f"""
+            INSERT INTO _api_tokens (user_id, name, token_hash, prefix, scope, expires_at)
+            VALUES (:uid, :name, :hash, :prefix, :scope, {expires})
+        """),
+        {"uid": user_id, "name": name[:255], "hash": hash_api_token(token),
+         "prefix": api_token_prefix(token), "scope": scope,
+         "exp": int(time.time()) + ttl if ttl else None},
+    )
+    row_id = conn.execute(
+        text("SELECT id FROM _api_tokens WHERE token_hash = :h"),
+        {"h": hash_api_token(token)},
+    ).scalar()
+    return token, row_id
+
+
+def list_api_tokens(conn: Connection, user_id: int) -> list[dict]:
+    """A user's tokens, newest first. Never includes the hash."""
+    rows = conn.execute(
+        text("""
+            SELECT id, name, prefix, scope, expires_at, last_used_at, created_at
+            FROM   _api_tokens
+            WHERE  user_id = :uid
+            ORDER  BY created_at DESC, id DESC
+        """),
+        {"uid": user_id},
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def revoke_api_token(conn: Connection, user_id: int, token_id: int) -> bool:
+    """Delete one of the user's tokens. False if it isn't theirs or doesn't exist."""
+    result = conn.execute(
+        text("DELETE FROM _api_tokens WHERE id = :id AND user_id = :uid"),
+        {"id": token_id, "uid": user_id},
+    )
+    return result.rowcount == 1
+
+
+def resolve_api_token(conn: Connection, token: str) -> tuple[dict, dict] | None:
+    """
+    Look up a raw API token. Returns (user_row, token_row) or None if the
+    token is unknown or expired. Records last_used_at as a side effect.
+    """
+    tok = conn.execute(
+        text("""
+            SELECT id, user_id, scope
+            FROM   _api_tokens
+            WHERE  token_hash = :h
+              AND  (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+        """),
+        {"h": hash_api_token(token)},
+    ).mappings().first()
+    if not tok:
+        return None
+
+    user = conn.execute(
+        text("SELECT * FROM _auth WHERE id = :uid"), {"uid": tok["user_id"]}
+    ).mappings().first()
+    if not user:
+        return None
+
+    conn.execute(
+        text("UPDATE _api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = :id"),
+        {"id": tok["id"]},
+    )
+    return dict(user), dict(tok)
+
+
 # ── Current-user dependency factory ──────────────────────────────────────────
 
 def make_get_current_user(get_db):
     """
     Returns a FastAPI dependency that resolves the bearer token to a user row.
     Raises 401 if no valid token.  Call once at app startup, pass result to Depends().
+
+    Accepts both session tokens (from /login) and personal API tokens
+    (spwa_pat_…). The returned row carries a "_token" key saying which:
+    {"kind": "session"} or {"kind": "api_token", "id": …, "scope": "read"|"write"}.
+    A read-scoped API token is refused (403) on anything but GET/HEAD/OPTIONS,
+    so existing routes need no changes to respect it.
     """
     def get_current_user(
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
         db: Connection = Depends(get_db),
     ) -> dict:
         token = extract_bearer_token(authorization)
         if not token:
             raise HTTPException(status_code=401, detail="Unauthorized")
+
+        if token.startswith(API_TOKEN_PREFIX):
+            found = resolve_api_token(db, token)
+            if not found:
+                raise HTTPException(status_code=401, detail="Unauthorized")
+            user, tok = found
+            if tok["scope"] != "write" and request.method not in SAFE_METHODS:
+                raise HTTPException(status_code=403, detail="This API token is read-only")
+            user["_token"] = {"kind": "api_token", "id": tok["id"], "scope": tok["scope"]}
+            return user
 
         row = db.execute(
             text("""
@@ -164,7 +288,7 @@ def make_get_current_user(get_db):
         if not row:
             raise HTTPException(status_code=401, detail="Unauthorized")
 
-        return dict(row)
+        return {**row, "_token": {"kind": "session"}}
 
     return get_current_user
 

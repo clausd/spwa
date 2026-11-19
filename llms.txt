@@ -137,7 +137,10 @@ spwa.auth        Low-level: hash_password(salt, pw, algo), verify_password(pw, r
                 extract_bearer_token, make_get_current_user(get_db),
                 check_rate_limit, record_login_failure, clear_login_failures,
                 create_magic_link(conn, dialect, email, *, ttl, purpose),
-                consume_magic_link(conn, dialect, token, *, purpose) -> row | None
+                consume_magic_link(conn, dialect, token, *, purpose) -> row | None,
+                create_api_token(conn, dialect, user_id, name, *, scope, ttl) -> (token, id),
+                list_api_tokens(conn, user_id), revoke_api_token(conn, user_id, id) -> bool,
+                resolve_api_token(conn, token) -> (user_row, token_row) | None
 spwa.db          make_engine(url=None) -> (engine, SQLDialect)   # reads DATABASE_URL
                 get_db_dependency(engine)                        # FastAPI Depends factory
                 SQLDialect(db_type).now() / .from_unixtime(param)
@@ -149,6 +152,24 @@ spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
                          magic_template is given — no template, no delivery, so
                          the routes are not mounted at all)
                 get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
+                    # Accepts session tokens AND personal API tokens (spwa_pat_…).
+                    # Row gets "_token": {"kind": "session"} or
+                    # {"kind": "api_token", "id", "scope": "read"|"write"}.
+                    # read-scoped tokens get 403 on anything but GET/HEAD/OPTIONS.
+spwa.tokens      router(get_db, dialect, *, max_ttl_days=None) -> APIRouter with
+                       GET /api-tokens, POST /api-tokens {name, scope?, expires_in_days?}
+                       → {id, token, …} (token shown once), DELETE /api-tokens/{id}.
+                       Session-only: an API token cannot list/mint/revoke tokens.
+                       Tokens are stored as SHA-256 in _api_tokens, never raw.
+spwa.pwa         router(name, *, short_name, description, start_url, display,
+                       theme_color, background_color, icons) -> APIRouter with
+                       GET /manifest.webmanifest, GET /sw.js (both Cache-Control: no-cache).
+                       Icons default to /static/icons/icon-{192,512}.png.
+                       The worker caches NOTHING (no fetch handler) — unhashed app files
+                       + a caching worker = users stuck on old code. It handles push
+                       ({title, body, url, tag} JSON) and notification clicks.
+                       Page side: <link rel="manifest" href="/manifest.webmanifest"> and
+                       navigator.serviceWorker.register('/sw.js').
 spwa.mail        send(to, subject, body, cfg=None)
                 send_template(to, template_path, vars, cfg=None)
                 render_template(path, vars) -> (subject, body)
@@ -196,9 +217,9 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
-Note: framework SQL runs on **first deploy only** — `spwa update` applies just pending app migrations. Columns added to framework tables after an app was deployed therefore need an `ALTER TABLE … IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). A wholly new framework *table* will not reach an already-deployed app; add it via that app's own migration.
+Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 
 ## Migrations
 

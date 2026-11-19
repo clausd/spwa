@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS _magic_links (
     INDEX idx_magic_email (email, created_at)
 ) ENGINE=InnoDB;
 
+-- Long-lived personal API tokens a user hands to an agent or script. Only the
+-- SHA-256 of the token is stored; the token itself is shown once, at creation.
+-- scope is 'read' (safe HTTP methods only) or 'write' (everything).
+CREATE TABLE IF NOT EXISTS _api_tokens (
+    id           INT AUTO_INCREMENT PRIMARY KEY,
+    user_id      INT NOT NULL,
+    name         VARCHAR(255) NOT NULL,
+    token_hash   VARCHAR(64) UNIQUE NOT NULL,
+    prefix       VARCHAR(32) NOT NULL,
+    scope        VARCHAR(16) NOT NULL DEFAULT 'write',
+    expires_at   TIMESTAMP NULL DEFAULT NULL,
+    last_used_at TIMESTAMP NULL DEFAULT NULL,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
+    INDEX idx_api_tokens_user (user_id)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     VARCHAR(255) PRIMARY KEY,
     failed_count INT NOT NULL DEFAULT 0,
