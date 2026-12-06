@@ -20,10 +20,12 @@ Provides:
 
 Depends on framework tables (_auth, _sessions, _email_verifications,
 _magic_links, _login_attempts) — applied by `spwa deploy` before app migrations.
+
+Routes are plain `def`: the db work and password hashing run in FastAPI's
+thread pool, not on the event loop.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
@@ -53,6 +55,7 @@ from spwa.auth import (
     verify_password,
 )
 from spwa.db import SQLDialect, get_row
+from spwa.web import json_body
 
 
 def router(get_db, dialect: SQLDialect, *,
@@ -70,10 +73,9 @@ def router(get_db, dialect: SQLDialect, *,
         return JSONResponse({"error": msg}, status_code=status)
 
     @r.post("/login")
-    async def login(request: Request, db: Connection = Depends(get_db)):
-        try:
-            body = await request.json()
-        except Exception:
+    def login(request: Request, body: dict | None = Depends(json_body),
+              db: Connection = Depends(get_db)):
+        if body is None:
             return _err("Missing credentials", 400)
 
         username = (body.get("username") or "").strip()
@@ -113,17 +115,16 @@ def router(get_db, dialect: SQLDialect, *,
         return {"token": token, "expires": expires}
 
     @r.post("/logout")
-    async def logout(request: Request, db: Connection = Depends(get_db)):
+    def logout(request: Request, db: Connection = Depends(get_db)):
         token = extract_bearer_token(request.headers.get("authorization"))
         if token:
             db.execute(text("DELETE FROM _sessions WHERE token = :t"), {"t": token})
         return {"ok": 1}
 
     @r.post("/register", status_code=201)
-    async def register(request: Request, db: Connection = Depends(get_db)):
-        try:
-            body = await request.json()
-        except Exception:
+    def register(request: Request, body: dict | None = Depends(json_body),
+                 db: Connection = Depends(get_db)):
+        if body is None:
             return _err("POST with JSON body required", 400)
 
         username = (body.get("username") or "").strip()
@@ -179,8 +180,8 @@ def router(get_db, dialect: SQLDialect, *,
 
         if email_template:
             try:
-                await asyncio.to_thread(
-                    mail.send_template, email, email_template,
+                mail.send_template(
+                    email, email_template,
                     {"username": username, "app_name": app_name, "verify_url": verify_url},
                 )
             except Exception as exc:
@@ -192,7 +193,7 @@ def router(get_db, dialect: SQLDialect, *,
         )
 
     @r.get("/verify_email/{token}")
-    async def verify_email(token: str, db: Connection = Depends(get_db)):
+    def verify_email(token: str, db: Connection = Depends(get_db)):
         row = db.execute(
             text(f"""
                 SELECT user_id
@@ -219,10 +220,9 @@ def router(get_db, dialect: SQLDialect, *,
     if magic_template:
 
         @r.post("/magic/request", status_code=202)
-        async def magic_request(request: Request, db: Connection = Depends(get_db)):
-            try:
-                body = await request.json()
-            except Exception:
+        def magic_request(request: Request, body: dict | None = Depends(json_body),
+                          db: Connection = Depends(get_db)):
+            if body is None:
                 return _err("POST with JSON body required", 400)
 
             email = normalize_email(body.get("email") or "")
@@ -257,8 +257,8 @@ def router(get_db, dialect: SQLDialect, *,
             magic_url = f"{base_url}/?magic={token}"
 
             try:
-                await asyncio.to_thread(
-                    mail.send_template, email, magic_template,
+                mail.send_template(
+                    email, magic_template,
                     {"email": email, "app_name": app_name, "magic_url": magic_url,
                      "minutes": str(magic_link_ttl // 60)},
                 )
@@ -268,10 +268,9 @@ def router(get_db, dialect: SQLDialect, *,
             return accepted
 
         @r.post("/magic/consume")
-        async def magic_consume(request: Request, db: Connection = Depends(get_db)):
-            try:
-                body = await request.json()
-            except Exception:
+        def magic_consume(request: Request, body: dict | None = Depends(json_body),
+                          db: Connection = Depends(get_db)):
+            if body is None:
                 return _err("POST with JSON body required", 400)
 
             token = (body.get("token") or "").strip()

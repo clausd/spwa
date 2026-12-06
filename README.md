@@ -50,6 +50,9 @@ Four capabilities apps can opt into (`spwa.toml → [capabilities]`):
 - **mail** — SMTP send + `{{variable}}` templates.
 - **cron** — top-level `crontab` file → scheduled callables in `<pkg>/tasks.py`.
 
+Plus, for agents: personal API tokens (`spwa.tokens`) and an MCP endpoint (`spwa.mcp`) that
+exposes only the tasks you list in `<pkg>/agent.py` — not the whole API.
+
 See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 
 ## Design promises

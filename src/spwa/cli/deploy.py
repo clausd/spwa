@@ -361,6 +361,9 @@ def _service_env(project: project_mod.Project, stack: dict[str, Any], app_name: 
     identity = stack.get("capabilities", {}).get("identity", {})
     if project.capabilities.identity and identity.get("password_algo"):
         env["SPWA_IDENTITY_PASSWORD_ALGO"] = str(identity["password_algo"])
+    db_cap = stack.get("capabilities", {}).get("db", {})
+    if project.capabilities.db and db_cap.get("statement_timeout_ms") is not None:
+        env["SPWA_DB_STATEMENT_TIMEOUT_MS"] = str(int(db_cap["statement_timeout_ms"]))
     mail = stack.get("capabilities", {}).get("mail", {})
     if project.capabilities.mail and mail.get("mode") == "smtp":
         env["SPWA_SMTP_HOST"] = mail.get("host", "")

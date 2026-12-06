@@ -122,8 +122,31 @@ client.
   `/llms.txt` per app ("here is what this app does, auth with a bearer token")
   already lets Claude Code and similar agents use an app well.
 
-### B2. Remote MCP endpoint per app (medium)
+### B2. Remote MCP endpoint per app (medium) — **DECIDED 2026-12-05: every app gets one. B2a DONE** (`spwa.mcp`)
 Mount `/mcp` (Streamable HTTP) in each app, provided by `spwa.mcp`.
+
+Decision: the MCP is *not* the full API. It exposes only the tasks the app author
+writes down in an explicit interface definition, and its auth is the B1 personal
+API token sent as `Authorization: Bearer spwa_pat_…`. OAuth (phase 2 below) waits.
+
+Proposed shape for the interface definition, following the cron convention
+(`crontab` + `<pkg>/tasks.py`):
+- `<pkg>/agent.py` holds the tools. It's not called `tasks.py`, because that name already
+  means cron jobs.
+- Each tool is a plain function with a `@spwa.mcp.tool(scope="read"|"write")`
+  decorator. The function name is the tool name, the docstring is its description,
+  and the type hints become its input schema. The signature is `(db, user, **args)`.
+- `app.include_router(spwa.mcp.router(get_db, agent))` serves `/mcp`. It takes the
+  imported module rather than a package name, so wiring stays explicit like every
+  other spwa router. An app that doesn't include it has no endpoint.
+- **Scope must be checked per tool, not per HTTP method.** Every MCP call is a POST,
+  so the read-only rule in `make_get_current_user` (GET/HEAD/OPTIONS only) would
+  turn away read tokens on every call. `/mcp` resolves the token itself. A read
+  token can't see write tools in `tools/list` and is refused if it calls one.
+- An agent can't reach anything that `make_require_session` guards, because every
+  tool is explicitly listed in `agent.py`.
+
+Earlier notes:
 - **Which tools to expose:** opt in explicitly rather than mapping every route
   automatically, e.g. `@spwa.mcp.tool` on a function, or
   `mcp.expose(route, name=…, description=…)`. Exposing everything automatically

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Connection
 
@@ -34,6 +34,7 @@ from spwa.auth import (
     revoke_api_token,
 )
 from spwa.db import SQLDialect
+from spwa.web import json_body
 
 MAX_TOKENS_PER_USER = 50
 
@@ -48,17 +49,15 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
         return JSONResponse({"error": msg}, status_code=status)
 
     @r.get("/api-tokens")
-    async def list_tokens(user: dict = Depends(session_user),
-                          db: Connection = Depends(get_db)):
+    def list_tokens(user: dict = Depends(session_user),
+                    db: Connection = Depends(get_db)):
         return list_api_tokens(db, user["id"])
 
     @r.post("/api-tokens", status_code=201)
-    async def create_token(request: Request,
-                           user: dict = Depends(session_user),
-                           db: Connection = Depends(get_db)):
-        try:
-            body = await request.json()
-        except Exception:
+    def create_token(body: dict | None = Depends(json_body),
+                     user: dict = Depends(session_user),
+                     db: Connection = Depends(get_db)):
+        if body is None:
             return _err("POST with JSON body required", 400)
 
         name = (body.get("name") or "").strip()
@@ -88,9 +87,9 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
         )
 
     @r.delete("/api-tokens/{token_id}")
-    async def delete_token(token_id: int,
-                           user: dict = Depends(session_user),
-                           db: Connection = Depends(get_db)):
+    def delete_token(token_id: int,
+                     user: dict = Depends(session_user),
+                     db: Connection = Depends(get_db)):
         if not revoke_api_token(db, user["id"], token_id):
             return _err("No such token", 404)
         return {"ok": 1}

@@ -35,7 +35,7 @@ Fixed set: **identity**, **db**, **mail**, **cron**. Each stack answers, per cap
 | Capability | Provider dimensions                                              |
 |------------|------------------------------------------------------------------|
 | identity   | `require_verification: bool`, `mail: <mail-cap-name>`, `password_algo: sha256\|argon2id` |
-| db         | `engine: postgres|mysql`, `mode: local|remote|managed`, admin creds |
+| db         | `engine: postgres|mysql`, `mode: local|remote|managed`, admin creds, `statement_timeout_ms` (optional) |
 | mail       | `mode: smtp|local-relay|none`, SMTP creds, `from_addr`            |
 | cron       | `mode: system|user`                                               |
 
@@ -141,7 +141,12 @@ spwa.auth        Low-level: hash_password(salt, pw, algo), verify_password(pw, r
                 create_api_token(conn, dialect, user_id, name, *, scope, ttl) -> (token, id),
                 list_api_tokens(conn, user_id), revoke_api_token(conn, user_id, id) -> bool,
                 resolve_api_token(conn, token) -> (user_row, token_row) | None
-spwa.db          make_engine(url=None) -> (engine, SQLDialect)   # reads DATABASE_URL
+spwa.db          make_engine(url=None, *, statement_timeout_ms=None) -> (engine, SQLDialect)
+                    # reads DATABASE_URL. Statement timeout ON by default (10 s):
+                    # SPWA_DB_STATEMENT_TIMEOUT_MS, set from the stack's
+                    # [capabilities.db] statement_timeout_ms; 0 = off; the argument wins.
+                    # Cron tasks run with it OFF (spwa.cron sets the env var to 0).
+                    # Postgres: statement_timeout. MySQL: max_execution_time (SELECTs only).
                 get_db_dependency(engine)                        # FastAPI Depends factory
                 SQLDialect(db_type).now() / .from_unixtime(param)
                 get_row / get_rows / insert_row / update_row / delete_row
@@ -164,6 +169,18 @@ spwa.tokens      router(get_db, dialect, *, max_ttl_days=None) -> APIRouter with
                        → {id, token, …} (token shown once), DELETE /api-tokens/{id}.
                        Session-only: an API token cannot list/mint/revoke tokens.
                        Tokens are stored as SHA-256 in _api_tokens, never raw.
+spwa.mcp         router(get_db, agent_module, *, name, version, instructions, path="/mcp")
+                       -> APIRouter with POST /mcp (MCP Streamable HTTP, stateless, JSON
+                       responses; GET → 405). Exposes ONLY the functions in the app's
+                       interface definition `<pkg>/agent.py` marked @mcp.tool(scope="read"|"write")
+                       (default "write"). Signature (db, user, **args): name → tool name,
+                       docstring → description, type hints → inputSchema (extra args refused).
+                       Module docstring → `instructions` sent on initialize.
+                       Auth: personal API token only (Bearer spwa_pat_…; sessions → 401).
+                       Scope is per tool, not per HTTP method: read tokens don't see write tools.
+                       raise mcp.ToolError("…") → isError result the agent sees + rollback;
+                       other exceptions → rollback, logged, "Internal error".
+                       dict results also go out as structuredContent. Not in agent.py = not reachable.
 spwa.pwa         router(name, *, short_name, description, start_url, display,
                        theme_color, background_color, icons) -> APIRouter with
                        GET /manifest.webmanifest, GET /sw.js (both Cache-Control: no-cache).
@@ -173,6 +190,12 @@ spwa.pwa         router(name, *, short_name, description, start_url, display,
                        ({title, body, url, tag} JSON) and notification clicks.
                        Page side: <link rel="manifest" href="/manifest.webmanifest"> and
                        navigator.serviceWorker.register('/sw.js').
+spwa.web         json_body — async dependency → request's JSON object or None, so routes
+                       that read a body can still be plain `def`.
+                       warn_async_db_routes(app, get_db) — call at the end of main.py; logs
+                       every `async def` route depending on get_db (directly or via
+                       get_current_user). Rule: routes that touch the db are plain `def` —
+                       sync SQLAlchemy in an async route blocks the event loop for everyone.
 spwa.mail        send(to, subject, body, cfg=None)
                 send_template(to, template_path, vars, cfg=None)
                 render_template(path, vars) -> (subject, body)

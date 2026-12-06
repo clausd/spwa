@@ -12,7 +12,8 @@ cron or the system crontab (per the stack's cron capability config), pointing
 each entry at `spwa cron run <name>`.
 
 At runtime `spwa cron run <name>` imports `<app_pkg>.tasks` (from spwa.toml's
-[app].package), looks up `<name>`, and invokes it.
+[app].package), looks up `<name>`, and invokes it — with the db statement
+timeout turned off (see spwa.db).
 """
 from __future__ import annotations
 
@@ -72,6 +73,9 @@ def render_crontab(app_pkg: str, app_venv: str, entries: list[tuple[str, str]],
 
 
 def _run_task(app_pkg: str, task_name: str) -> int:
+    # Batch jobs legitimately run long queries; the web statement timeout is off
+    # for any engine the task builds (an explicit statement_timeout_ms still wins).
+    os.environ["SPWA_DB_STATEMENT_TIMEOUT_MS"] = "0"
     try:
         module = importlib.import_module(f"{app_pkg}.tasks")
     except ModuleNotFoundError:

@@ -4,6 +4,10 @@ Runtime API for apps:
     from spwa import db
     engine, dialect = db.make_engine()   # reads DATABASE_URL from env
     get_db = db.get_db_dependency(engine)
+
+Every engine has a statement timeout (default 10 s, SPWA_DB_STATEMENT_TIMEOUT_MS,
+0 = off): a runaway query otherwise holds a pool connection and a worker thread
+until it finishes. Cron tasks run with it off — spwa.cron sets the variable to 0.
 """
 from __future__ import annotations
 
@@ -11,7 +15,9 @@ import os
 from typing import Any, Generator
 from urllib.parse import urlparse
 
-from sqlalchemy import create_engine, text, Engine, Connection
+from sqlalchemy import create_engine, event, text, Engine, Connection
+
+DEFAULT_STATEMENT_TIMEOUT_MS = 10_000
 
 
 class SQLDialect:
@@ -40,8 +46,24 @@ def _dialect_from_url(url: str) -> str:
     raise ValueError(f"unrecognized DATABASE_URL scheme: {scheme!r}")
 
 
-def make_engine(url: str | None = None) -> tuple[Engine, SQLDialect]:
-    """Create a SQLAlchemy engine + dialect. Reads DATABASE_URL from env if url unset."""
+def configured_statement_timeout_ms() -> int:
+    """The configured timeout: SPWA_DB_STATEMENT_TIMEOUT_MS, else the default."""
+    raw = os.environ.get("SPWA_DB_STATEMENT_TIMEOUT_MS", "").strip()
+    if not raw:
+        return DEFAULT_STATEMENT_TIMEOUT_MS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        raise RuntimeError(f"SPWA_DB_STATEMENT_TIMEOUT_MS must be whole milliseconds, got {raw!r}")
+
+
+def make_engine(url: str | None = None, *,
+                statement_timeout_ms: int | None = None) -> tuple[Engine, SQLDialect]:
+    """Create a SQLAlchemy engine + dialect. Reads DATABASE_URL from env if url unset.
+
+    statement_timeout_ms caps how long one statement may run; None reads
+    SPWA_DB_STATEMENT_TIMEOUT_MS (default 10 s), 0 turns it off. On MySQL it
+    is max_execution_time, which only applies to SELECTs."""
     url = url or os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError(
@@ -52,7 +74,31 @@ def make_engine(url: str | None = None) -> tuple[Engine, SQLDialect]:
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://"):]
     dialect = SQLDialect(_dialect_from_url(url))
-    return create_engine(url), dialect
+    engine = create_engine(url)
+    timeout = _resolve_timeout(statement_timeout_ms)
+    if timeout:
+        _set_statement_timeout(engine, dialect, timeout)
+    return engine, dialect
+
+
+def _resolve_timeout(explicit: int | None) -> int:
+    return configured_statement_timeout_ms() if explicit is None else max(0, int(explicit))
+
+
+def _set_statement_timeout(engine: Engine, dialect: SQLDialect, ms: int) -> None:
+    """Set the timeout on each new DBAPI connection. Committed, so the pool's
+    rollback-on-return does not undo it."""
+    if dialect.db_type == "postgres":
+        sql = f"SET statement_timeout = {ms}"
+    else:
+        sql = f"SET SESSION max_execution_time = {ms}"
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_conn, _record):
+        cur = dbapi_conn.cursor()
+        cur.execute(sql)
+        cur.close()
+        dbapi_conn.commit()
 
 
 def get_db_dependency(engine: Engine):
