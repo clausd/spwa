@@ -123,6 +123,64 @@ def generate_salt() -> str:
     return generate_token()[:32]
 
 
+def set_password(conn: Connection, user_id: int, password: str) -> None:
+    """Replace a user's password, hashed with the configured algorithm."""
+    salt = generate_salt()
+    algo = configured_password_algo()
+    conn.execute(
+        text("""
+            UPDATE _auth
+            SET    password_salt = :salt, password_hash = :hash, password_algo = :algo
+            WHERE  id = :uid
+        """),
+        {"salt": salt, "hash": hash_password(salt, password, algo), "algo": algo, "uid": user_id},
+    )
+
+
+# ── Sessions ──────────────────────────────────────────────────────────────────
+
+SESSION_TTL = 86400 * 7
+SESSION_VIA = ("password", "magic")
+
+
+def create_session(conn: Connection, dialect, user_id: int, *,
+                   via: str = "password", ttl: int = SESSION_TTL) -> tuple[str, int]:
+    """Start a session and return (token, expires_unix). via records how the
+    user proved who they are: "password" or "magic" (an emailed link)."""
+    if via not in SESSION_VIA:
+        raise ValueError(f"via must be one of {', '.join(SESSION_VIA)}")
+    token = generate_token()
+    expires = int(time.time()) + ttl
+    conn.execute(
+        text(f"""
+            INSERT INTO _sessions (token, user_id, expires_at, via)
+            VALUES (:token, :user_id, {dialect.from_unixtime(':expires')}, :via)
+        """),
+        {"token": token, "user_id": user_id, "expires": expires, "via": via},
+    )
+    return token, expires
+
+
+def is_recent_magic_session(conn: Connection, dialect, token: str, within: int) -> bool:
+    """True if this session came from a magic link less than `within` seconds ago."""
+    return conn.execute(
+        text(f"""
+            SELECT 1 FROM _sessions
+            WHERE  token = :t AND via = 'magic'
+              AND  created_at > {dialect.from_unixtime(':since')}
+        """),
+        {"t": token, "since": int(time.time()) - within},
+    ).first() is not None
+
+
+def end_other_sessions(conn: Connection, user_id: int, keep_token: str) -> None:
+    """Sign the user out everywhere except the session in hand."""
+    conn.execute(
+        text("DELETE FROM _sessions WHERE user_id = :uid AND token <> :t"),
+        {"uid": user_id, "t": keep_token},
+    )
+
+
 # ── Bearer token extraction ───────────────────────────────────────────────────
 
 def extract_bearer_token(authorization: str | None) -> str | None:

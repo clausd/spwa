@@ -138,6 +138,9 @@ spwa.auth        Low-level: hash_password(salt, pw, algo), verify_password(pw, r
                 check_rate_limit, record_login_failure, clear_login_failures,
                 create_magic_link(conn, dialect, email, *, ttl, purpose),
                 consume_magic_link(conn, dialect, token, *, purpose) -> row | None,
+                set_password(conn, user_id, pw),
+                create_session(conn, dialect, user_id, *, via="password"|"magic") -> (token, expires),
+                is_recent_magic_session(conn, dialect, token, within_s), end_other_sessions(conn, uid, keep),
                 create_api_token(conn, dialect, user_id, name, *, scope, ttl) -> (token, id),
                 list_api_tokens(conn, user_id), revoke_api_token(conn, user_id, id) -> bool,
                 resolve_api_token(conn, token) -> (user_row, token_row) | None
@@ -156,6 +159,11 @@ spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
                        + POST /magic/request, POST /magic/consume  (only when
                          magic_template is given — no template, no delivery, so
                          the routes are not mounted at all)
+                       + POST /password {password, current_password?} — session only.
+                         Without current_password it works only from a session made by
+                         /magic/consume < 15 min ago: that IS password reset (email link →
+                         set new password). Signs out the user's other sessions.
+                         Sessions record `via` ('password'|'magic') in _sessions.via.
                 get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
                     # Accepts session tokens AND personal API tokens (spwa_pat_…).
                     # Row gets "_token": {"kind": "session"} or

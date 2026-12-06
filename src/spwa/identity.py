@@ -16,7 +16,13 @@ Provides:
     POST   /register              → {ok, message}  (201; sends verification email)
     GET    /verify_email/{token}  → {ok, message}
     POST   /magic/request         → {ok, message}  (202; always, sends sign-in link)
-    POST   /magic/consume         → {token, expires}
+    POST   /magic/consume         → {token, expires, via: "magic"}
+    POST   /password              → {ok}  {password, current_password?}
+
+Password reset is a magic link followed by POST /password: a session that
+came from a magic link less than PASSWORD_RESET_WINDOW ago may set a new
+password without the old one. Otherwise current_password is required. Either
+way the user's other sessions are signed out, and API tokens can't do it.
 
 Depends on framework tables (_auth, _sessions, _email_verifications,
 _magic_links, _login_attempts) — applied by `spwa deploy` before app migrations.
@@ -44,18 +50,26 @@ from spwa.auth import (
     configured_password_algo,
     consume_magic_link,
     create_magic_link,
+    create_session,
+    end_other_sessions,
     extract_bearer_token,
     generate_salt,
     generate_token,
     hash_password,
+    is_recent_magic_session,
     make_get_current_user,
+    make_require_session,
     normalize_email,
     record_login_failure,
+    set_password,
     upgrade_password_hash,
     verify_password,
 )
 from spwa.db import SQLDialect, get_row
 from spwa.web import json_body
+
+PASSWORD_RESET_WINDOW = 900   # seconds a magic-link session may set a password without the old one
+MIN_PASSWORD_LENGTH = 8
 
 
 def router(get_db, dialect: SQLDialect, *,
@@ -103,15 +117,7 @@ def router(get_db, dialect: SQLDialect, *,
         # behind the configured algorithm. Invisible to the user, no reset.
         upgrade_password_hash(db, user, password)
 
-        token = generate_token()
-        expires = int(time.time()) + 86400 * 7
-        db.execute(
-            text(f"""
-                INSERT INTO _sessions (token, user_id, expires_at)
-                VALUES (:token, :user_id, {dialect.from_unixtime(':expires')})
-            """),
-            {"token": token, "user_id": user["id"], "expires": expires},
-        )
+        token, expires = create_session(db, dialect, user["id"])
         return {"token": token, "expires": expires}
 
     @r.post("/logout")
@@ -135,8 +141,8 @@ def router(get_db, dialect: SQLDialect, *,
             return _err("username, password and email are required", 400)
         if not re.match(r"\A[^@\s]+@[^@\s]+\.[^@\s]+\Z", email):
             return _err("Invalid email address", 400)
-        if len(password) < 8:
-            return _err("Password must be at least 8 characters", 400)
+        if len(password) < MIN_PASSWORD_LENGTH:
+            return _err(f"Password must be at least {MIN_PASSWORD_LENGTH} characters", 400)
 
         if get_row(db, "_auth", {"username": username}):
             return _err("Username already taken", 409)
@@ -283,16 +289,39 @@ def router(get_db, dialect: SQLDialect, *,
 
             clear_login_failures(db, f"magic:{user['email']}")
 
-            session = generate_token()
-            expires = int(time.time()) + 86400 * 7
-            db.execute(
-                text(f"""
-                    INSERT INTO _sessions (token, user_id, expires_at)
-                    VALUES (:token, :user_id, {dialect.from_unixtime(':expires')})
-                """),
-                {"token": session, "user_id": user["id"], "expires": expires},
-            )
-            return {"token": session, "expires": expires}
+            session, expires = create_session(db, dialect, user["id"], via="magic")
+            return {"token": session, "expires": expires, "via": "magic"}
+
+    # ── Password change / reset ──────────────────────────────────────────────
+
+    session_user = make_require_session(make_get_current_user(get_db))
+
+    @r.post("/password")
+    def change_password(request: Request, body: dict | None = Depends(json_body),
+                        user: dict = Depends(session_user),
+                        db: Connection = Depends(get_db)):
+        if body is None:
+            return _err("POST with JSON body required", 400)
+        password = body.get("password") or ""
+        current = body.get("current_password") or ""
+        if len(password) < MIN_PASSWORD_LENGTH:
+            return _err(f"Password must be at least {MIN_PASSWORD_LENGTH} characters", 400)
+
+        token = extract_bearer_token(request.headers.get("authorization"))
+        if current:
+            rate_msg = check_rate_limit(db, user["username"])
+            if rate_msg:
+                return _err(rate_msg, 429)
+            if not verify_password(current, user):
+                record_login_failure(db, user["username"])
+                return _err("Current password is wrong", 403)
+            clear_login_failures(db, user["username"])
+        elif not is_recent_magic_session(db, dialect, token, PASSWORD_RESET_WINDOW):
+            return _err("current_password is required — or sign in with an email link to reset it", 403)
+
+        set_password(db, user["id"], password)
+        end_other_sessions(db, user["id"], token)
+        return {"ok": 1}
 
     return r
 

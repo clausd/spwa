@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS _sessions (
     user_id    INT NOT NULL,
     expires_at TIMESTAMP NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- 'password' or 'magic'; see framework-postgres.sql
+    via        VARCHAR(16) NOT NULL DEFAULT 'password',
     FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
     INDEX idx_sessions_token (token),
     INDEX idx_sessions_expires (expires_at)

@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS _sessions (
     expires_at TIMESTAMP NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+-- How the session was made: 'password' or 'magic'. A fresh magic-link session
+-- may set a new password without the old one (POST /password) — that is the reset.
+ALTER TABLE _sessions ADD COLUMN IF NOT EXISTS via TEXT NOT NULL DEFAULT 'password';
 CREATE INDEX IF NOT EXISTS idx_sessions_token   ON _sessions(token);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON _sessions(expires_at);
 
