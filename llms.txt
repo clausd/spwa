@@ -195,6 +195,9 @@ spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
                          /magic/consume < 15 min ago: that IS password reset (email link →
                          set new password). Signs out the user's other sessions.
                          Sessions record `via` ('password'|'magic') in _sessions.via.
+                + may_join=lambda db, email: … → invite-only sign-up: only addresses it accepts
+                  can make an account (/register 403; /magic/request sends nothing but
+                  answers the same; /magic/consume refuses). Existing accounts always sign in.
                 get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
                     # Accepts session tokens AND personal API tokens (spwa_pat_…).
                     # Row gets "_token": {"kind": "session"} or

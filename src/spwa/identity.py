@@ -19,6 +19,9 @@ Provides:
     POST   /magic/consume         → {token, expires, via: "magic"}
     POST   /password              → {ok}  {password, current_password?}
 
+Sign-up can be invite-only: pass may_join(db, email) and only addresses it
+accepts can make an account; everyone who has one still signs in.
+
 Password reset is a magic link followed by POST /password: a session that
 came from a magic link less than PASSWORD_RESET_WINDOW ago may set a new
 password without the old one. Otherwise current_password is required. Either
@@ -36,7 +39,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Callable
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -78,13 +81,23 @@ def router(get_db, dialect: SQLDialect, *,
            email_template: str | Path | None = None,
            magic_template: str | Path | None = None,
            magic_link_ttl: int = 900,
-           require_verification: bool = True) -> APIRouter:
+           require_verification: bool = True,
+           may_join: Callable[[Connection, str], bool] | None = None) -> APIRouter:
     """Build a router with /login, /logout, /register, /verify_email/{token},
-    and — when magic_template is supplied — /magic/request and /magic/consume."""
+    and — when magic_template is supplied — /magic/request and /magic/consume.
+
+    may_join(db, email) decides who may make a new account (invite-only
+    sign-up, say); without it anyone may. People who have an account always
+    sign in. /register refuses with 403; /magic/request quietly sends nothing
+    (its answer stays the same, so it reveals nothing); /magic/consume refuses
+    a link whose new account is no longer welcome."""
     r = APIRouter(tags=["identity"])
 
     def _err(msg: str, status: int = 400) -> JSONResponse:
         return JSONResponse({"error": msg}, status_code=status)
+
+    def _known(db: Connection, email: str) -> bool:
+        return db.execute(text("SELECT 1 FROM _auth WHERE email = :e"), {"e": email}).first() is not None
 
     @r.post("/login")
     def login(request: Request, body: dict | None = Depends(json_body),
@@ -144,6 +157,8 @@ def router(get_db, dialect: SQLDialect, *,
         if len(password) < MIN_PASSWORD_LENGTH:
             return _err(f"Password must be at least {MIN_PASSWORD_LENGTH} characters", 400)
 
+        if may_join and not may_join(db, normalize_email(email)):
+            return _err("Sign-up is by invitation only", 403)
         if get_row(db, "_auth", {"username": username}):
             return _err("Username already taken", 409)
         if get_row(db, "_auth", {"email": email}):
@@ -248,6 +263,9 @@ def router(get_db, dialect: SQLDialect, *,
                 status_code=202,
             )
 
+            if may_join and not _known(db, email) and not may_join(db, email):
+                return accepted   # not invited: same answer, nothing sent
+
             try:
                 token = create_magic_link(db, dialect, email, ttl=magic_link_ttl)
             except ValueError:
@@ -282,6 +300,12 @@ def router(get_db, dialect: SQLDialect, *,
             token = (body.get("token") or "").strip()
             if not token:
                 return _err("token is required", 400)
+
+            if may_join:
+                link = db.execute(text("SELECT email FROM _magic_links WHERE token = :t"),
+                                  {"t": token}).mappings().first()
+                if link and not _known(db, link["email"]) and not may_join(db, link["email"]):
+                    return _err("Invalid or expired sign-in link", 400)
 
             user = consume_magic_link(db, dialect, token)
             if not user:

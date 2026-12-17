@@ -161,3 +161,51 @@ def test_wrong_current_password_counts_toward_the_login_rate_limit(client):
     codes = [_set_password(client, session, password="new-password",
                            current_password="wrong").status_code for _ in range(8)]
     assert 429 in codes
+
+
+# ── Invite-only sign-up: may_join ────────────────────────────────────────────
+
+@pytest.fixture
+def invite_only(engine, tmp_path, monkeypatch):
+    mail_log = tmp_path / "mail.log"
+    monkeypatch.setenv("SPWA_MAIL_LOG", str(mail_log))
+    template = tmp_path / "magic.txt"
+    template.write_text("Subject: Sign in\n\n{{magic_url}}\n")
+    invited = {"bob@example.com"}
+    app = FastAPI()
+    app.include_router(identity.router(
+        db.get_db_dependency(engine), engine.dialect_helper,
+        app_url="https://app.test", magic_template=template, require_verification=False,
+        may_join=lambda conn, email: email in invited))
+    tc = TestClient(app)
+    tc.mail_log, tc.invited = mail_log, invited
+    return tc
+
+
+def _links(client):
+    return re.findall(r"\?magic=(\w+)", client.mail_log.read_text()) if client.mail_log.exists() else []
+
+
+def test_strangers_get_no_link_and_no_account(engine, invite_only):
+    r = invite_only.post("/magic/request", json={"email": "eve@example.com"})
+    assert r.status_code == 202                       # the same answer as for anyone
+    assert _links(invite_only) == []
+    r = invite_only.post("/register", json={"username": "eve", "email": "eve@example.com",
+                                            "password": "long-enough"})
+    assert (r.status_code, r.json()["error"]) == (403, "Sign-up is by invitation only")
+    with engine.connect() as c:
+        assert c.execute(text("SELECT COUNT(*) FROM _auth")).scalar() == 0
+
+
+def test_the_invited_join_and_members_always_sign_in(engine, invite_only):
+    _magic_session(invite_only, "bob@example.com")    # invited: account made
+    invite_only.invited.clear()                       # invitations closed
+    _magic_session(invite_only, "bob@example.com")    # still signs in: he has an account
+
+
+def test_a_withdrawn_invitation_stops_its_link(invite_only):
+    invite_only.post("/magic/request", json={"email": "bob@example.com"})
+    (token,) = _links(invite_only)
+    invite_only.invited.clear()
+    r = invite_only.post("/magic/consume", json={"token": token})
+    assert r.status_code == 400
