@@ -59,6 +59,11 @@ def cmd_info(stack: str | None) -> None:
         stack = proj.stack
     data = vault.load_stack(stack)
     click.echo(_dump_toml(data))
+    for app in vault.list_apps(stack):
+        if app in data.get("apps", {}):
+            continue  # inline, shown above
+        click.echo(f"# app {app}: {vault.app_path(stack, app)}")
+        click.echo(_dump_toml(vault.load_app_file(stack, app), prefix=f"apps.{app}"))
 
 
 # ── configure ────────────────────────────────────────────────────────────────
@@ -107,12 +112,13 @@ def cmd_export(stack: str | None, out: str) -> None:
     file (age refuses this by default — provide one or set SPWA_ALLOW_PLAINTEXT=1).
     """
     with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as tmp:
-        bundle: dict[str, Any] = {"format": 1, "stacks": {}}
-        if stack:
-            bundle["stacks"][stack] = vault.load_stack(stack)
-        else:
-            for name in vault.list_stacks():
-                bundle["stacks"][name] = vault.load_stack(name)
+        bundle: dict[str, Any] = {"format": 1, "stacks": {}, "apps": {}}
+        for name in [stack] if stack else vault.list_stacks():
+            bundle["stacks"][name] = vault.load_stack(name)
+            files = {app: vault.load_app_file(name, app) for app in vault.list_apps(name)}
+            files = {app: data for app, data in files.items() if data}
+            if files:
+                bundle["apps"][name] = files
         tmp.write(_dump_toml(bundle))
         source = Path(tmp.name)
     try:
@@ -144,6 +150,8 @@ def cmd_import(source: str) -> None:
                 if not click.confirm(f"stack '{name}' already exists — overwrite?"):
                     continue
             vault.save_stack(name, data)
+            for app, app_data in bundle.get("apps", {}).get(name, {}).items():
+                vault.save_app_file(name, app, app_data)
             click.echo(f"  imported '{name}'")
     finally:
         dest.unlink(missing_ok=True)

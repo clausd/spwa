@@ -18,9 +18,11 @@ every capability needs an app-scoped layer, and only some have it:
 - **db** — fine by construction; each app gets its own database and role.
 - **identity, cron** — untested with several apps sharing a stack.
 
-The real fix is probably an explicit `[apps.<name>.capabilities.<cap>]` layer
-that merges over the stack's, rather than routing overrides through env vars.
-Worth designing before a third app lands on a shared stack.
+Done: app files (`~/.spwa/stacks/<stack>/<app>.toml`) with their own
+`[capabilities.<cap>]` keys. They complete the host's rather than override them,
+and a key set in both is refused. The `SPWA_SMTP_*` env overrides still work
+but are no longer needed. Still open: `spwa configure` writes only the host
+file; an `--app` flag for the app-level keys would finish it.
 
 ## Lessons from Readme (guiltfree_feeds) that belong in the framework
 

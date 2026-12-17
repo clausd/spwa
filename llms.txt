@@ -24,7 +24,7 @@
 ## Two entities the CLI manages
 
 1. **App** (`spwa.toml` at repo root) — the current project. Which stack to deploy to; which capabilities it uses.
-2. **Stacks** (`~/.spwa/stacks/<name>.toml`) — global vault of infrastructure configs. One stack can host multiple apps (`[apps]` claim table).
+2. **Stacks** (`~/.spwa/stacks/<name>.toml`) — global vault of infrastructure configs: the host. One stack hosts many apps, each with its own file `~/.spwa/stacks/<name>/<app>.toml` (see "App files").
 
 Global commands work anywhere. App commands require `spwa.toml` (walked up from cwd).
 
@@ -88,10 +88,41 @@ from_addr = "noreply@example.com"
 enabled = true
 mode = "user"
 
-[apps.myapp]           # claim table — populated by `spwa deploy`
-deploy_dir = "/opt/myapp"
-domain = "myapp.example.com"
 ```
+
+## App files (`~/.spwa/stacks/prod/myapp.toml`)
+
+One per app on the stack, 0600. Holds what is the app's alone; the host file
+holds what apps share. `spwa deploy` writes deploy_dir/domain here.
+
+```toml
+deploy_dir = "/opt/myapp"        # written by spwa deploy
+domain = "myapp.example.com"
+
+[tls]                            # beats [server.tls]
+mode = "host-cert"
+cert = "/etc/ssl/x/x.crt"
+key = "/etc/ssl/x/x.key"
+
+[env]                            # app secrets
+SLACK_SIGNING_SECRET = "…"
+
+[capabilities.mail]              # completes the host's [capabilities.mail]
+user = "noreply@myapp.example.com"
+password = "…"
+from_addr = "noreply@myapp.example.com"
+```
+
+**No key may be set in both files.** Deploy merges host + app file and refuses
+on any overlap (`capabilities.mail.from_addr is set in both …`). So to give each
+app its own sender, keep only the shared SMTP server (host, port, ssl) in the
+host file and move user/password/from_addr into each app file. An app may also
+supply a whole capability the host lacks.
+
+Older stacks have inline `[apps.<app>]` tables in the host file. They still
+work, under the same no-overlap rule, and move into the app file the first time
+deploy writes to it. `spwa info <stack>` shows both; export/import and archive
+carry app files along.
 
 ## Project file shape (`spwa.toml`)
 
@@ -267,7 +298,7 @@ Optional, opt-in:
 Apps can define additional env vars in two places, merged at deploy time:
 
 - `[app.env]` in `spwa.toml` — **committed, so non-secret defaults only**.
-- `[apps.<app-name>.env]` in `~/.spwa/stacks/<stack>.toml` — secrets. **Wins on key collision.**
+- `[env]` in the app file `~/.spwa/stacks/<stack>/<app-name>.toml` (or legacy `[apps.<app-name>.env]` in the stack file) — secrets. **Wins on key collision.**
 
 ```toml
 # spwa.toml (committed)
@@ -275,8 +306,8 @@ Apps can define additional env vars in two places, merged at deploy time:
 API_BASE = "https://api.example.com"
 MAX_UPLOAD_MB = 25
 
-# ~/.spwa/stacks/prod.toml (never committed, chmod 0600)
-[apps.myapp.env]
+# ~/.spwa/stacks/prod/myapp.toml (never committed, chmod 0600)
+[env]
 SLACK_SIGNING_SECRET = "…"
 ```
 
@@ -326,6 +357,7 @@ Small, low-magic flow:
 /Users/clausdahl/prj/misc/spwa/         # this repo
     src/spwa/                            # runtime library
         auth.py, db.py, identity.py, mail.py, cron.py
+        history.py, workspaces.py, tokens.py, mcp.py, pwa.py, web.py
         cli/                            # deploy tooling
             main.py     configure.py    deploy.py
             vault.py    project.py      crypto.py

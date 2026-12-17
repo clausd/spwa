@@ -18,7 +18,9 @@ Puts a `spwa` binary on your PATH and exposes `from spwa import ...` for apps.
 ## Two things the CLI manages
 
 - **The app** — the current repo, described by `spwa.toml`.
-- **The stacks** — named infrastructure configs in `~/.spwa/stacks/*.toml`. One stack can host many apps.
+- **The stacks** — named infrastructure configs in `~/.spwa/stacks/*.toml`. One stack can host many apps;
+  each app's own settings and secrets (domain, tls, env, its own mail login) live in
+  `~/.spwa/stacks/<stack>/<app>.toml`. A setting lives in one file or the other, never both: deploy refuses an overlap.
 
 Global commands (`spwa stacks`, `spwa configure`, `spwa info`, ...) work anywhere. App commands (`spwa deploy`, `spwa update`, ...) require a `spwa.toml` in the current directory (or an ancestor).
 

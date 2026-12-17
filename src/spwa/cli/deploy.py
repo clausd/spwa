@@ -282,11 +282,7 @@ def _record_deploy(stack_name: str, app_name: str, deploy_dir: str, domain: str)
     entry holds. Re-reads the file rather than saving the copy loaded at the
     start: a deploy takes minutes, and tls/env blocks written meanwhile must
     survive too."""
-    stack = vault.load_stack(stack_name)
-    entry = stack.setdefault("apps", {}).setdefault(app_name, {})
-    entry["deploy_dir"] = deploy_dir
-    entry["domain"] = domain
-    vault.save_stack(stack_name, stack)
+    vault.update_app(stack_name, app_name, {"deploy_dir": deploy_dir, "domain": domain})
 
 
 def _deploy_dir(app_name: str) -> str:
@@ -334,7 +330,7 @@ def _systemd_escape(value: str) -> str:
 
 def _app_env(project: project_mod.Project, stack: dict[str, Any], app_name: str) -> dict[str, str]:
     """App-declared environment: non-secret defaults from spwa.toml's [app.env],
-    overridden by [apps.<name>.env] in the stack vault.
+    overridden by [env] in the app's vault file.
 
     The split is the point — spwa.toml is committed, so secrets live only in the
     vault, and the vault always wins on a key collision."""
@@ -480,8 +476,8 @@ def _refuse_to_drop_tls(host: Host, stack: dict[str, Any], app_name: str) -> Non
     if ssh_run(host, f"grep -qs ssl_certificate {site}", check=False).returncode == 0:
         raise click.ClickException(
             f"{app_name} is served over HTTPS now, but the stack has no tls setting for it,\n"
-            f"so this would turn HTTPS off. Add an [apps.{app_name}.tls] block to the stack\n"
-            f"file (see `ssl_certificate` in {site} on the host for the paths in use).\n"
+            f"so this would turn HTTPS off. Add a [tls] block to the app's vault file,\n"
+            f"~/.spwa/stacks/<stack>/{app_name}.toml (see `ssl_certificate` in {site} on the host for the paths in use).\n"
             f"To go HTTP-only on purpose, remove {site} on the host first."
         )
 
@@ -737,10 +733,10 @@ def _per_app_db_url(db: dict[str, Any], app_name: str, app_password: str) -> str
 def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
     project = project_mod.require_project()
     stack_name = _resolve_stack_name(project, stack_override)
-    stack = vault.load_stack(stack_name)
+    app_name = project.name
+    stack = vault.app_view(stack_name, app_name)
     _capability_check(project, stack)
 
-    app_name = project.name
     host = _host_from_stack(stack)
 
     if adopt:
@@ -780,11 +776,9 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
         if nginx_body.returncode == 0 and "/etc/letsencrypt/live/" in nginx_body.stdout:
             adopted_entry["tls"] = {"mode": "letsencrypt"}
         # Keep settings already in the entry (env, a tls block the user wrote).
-        entry = stack.setdefault("apps", {}).setdefault(app_name, {})
-        if "tls" in entry:
+        if "tls" in stack["apps"][app_name]:
             adopted_entry.pop("tls", None)
-        entry.update(adopted_entry)
-        vault.save_stack(stack_name, stack)
+        vault.update_app(stack_name, app_name, adopted_entry)
         click.echo(f"claimed '{app_name}' on stack '{stack_name}'.")
         click.echo(f"  system_user:  {adopted_entry.get('system_user') or '(unknown — spwa will default to app name)'}")
         click.echo(f"  deploy_dir:   {adopted_dir}")
@@ -881,8 +875,8 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
 def cmd_update(stack_override: str | None = None) -> None:
     project = project_mod.require_project()
     stack_name = _resolve_stack_name(project, stack_override)
-    stack = vault.load_stack(stack_name)
     app_name = project.name
+    stack = vault.app_view(stack_name, app_name)
     if not _is_deployed(stack, app_name):
         raise click.ClickException(
             f"stack '{stack_name}' has no deploy of '{app_name}'. Run `spwa deploy` first."
