@@ -58,9 +58,15 @@ def ssh_run(host: Host, command: str, *, check: bool = True,
 
 
 def rsync_up(host: Host, source: str, dest: str, *,
-             excludes: Iterable[str] = ()) -> None:
+             excludes: Iterable[str] = (), skip_gitignored: bool = False) -> None:
+    """Mirror source to dest. skip_gitignored leaves out what the source's
+    .gitignore files name, and removes any such file already at dest: for
+    spwa's own code, where an ignored file is a local secret, never a build
+    product (an app's ignored build output, by contrast, has to ship)."""
     ssh_cmd = " ".join(["ssh", *host.ssh_opts()])
     args = ["rsync", "-az", "--delete", "-e", ssh_cmd]
+    if skip_gitignored:
+        args += ["--filter", ":- .gitignore", "--delete-excluded"]
     for pat in excludes:
         args += ["--exclude", pat]
     args += [f"{source}/", f"{host.target}:{dest}/"]

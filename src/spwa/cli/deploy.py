@@ -819,7 +819,7 @@ def cmd_deploy(stack_override: str | None, adopt: bool, force: bool) -> None:
     spwa_source = Path(__file__).resolve().parents[3]
     click.echo(f"3b. Syncing spwa framework → /opt/spwa (shared, from {spwa_source.name})…")
     ssh_run(host, "mkdir -p /opt/spwa && chmod 755 /opt/spwa")
-    rsync_up(host, str(spwa_source), "/opt/spwa", excludes=RSYNC_EXCLUDES)
+    rsync_up(host, str(spwa_source), "/opt/spwa", excludes=RSYNC_EXCLUDES, skip_gitignored=True)
 
     click.echo("4. Installing TLS cert (if configured)…")
     tls_cert, tls_key = _install_tls_cert(host, stack, app_name, domain)
@@ -895,7 +895,7 @@ def cmd_update(stack_override: str | None = None) -> None:
     spwa_source = Path(__file__).resolve().parents[3]
     click.echo("1b. Syncing spwa framework → /opt/spwa…")
     ssh_run(host, "mkdir -p /opt/spwa && chmod 755 /opt/spwa")
-    rsync_up(host, str(spwa_source), "/opt/spwa", excludes=RSYNC_EXCLUDES)
+    rsync_up(host, str(spwa_source), "/opt/spwa", excludes=RSYNC_EXCLUDES, skip_gitignored=True)
 
     click.echo("2. Reinstalling spwa framework + app…")
     # The venv might not exist yet (first `spwa update` after `spwa deploy --adopt`).
