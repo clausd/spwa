@@ -253,6 +253,19 @@ spwa.history     Edit history ("edited by"), PostgreSQL only. Opt a table in fro
                        prune(db, older_than_days=N). History keeps values after a row is
                        deleted: when a user deletes content or their account, forget it too.
                        MySQL: set_actor is a no-op, readers raise.
+spwa.presence    Who else has a resource open, live. router(engine, authorize) where
+                       authorize(db, user, room) -> bool is the app's access rule (e.g.
+                       workspaces.can on the row the room names). Rooms: [A-Za-z0-9_.:-]{1,128},
+                       e.g. "list:42". POST /presence/{room} {client_id, state?} heartbeat
+                       (every 10 s; gone 30 s after the last), DELETE /presence/{room}/{client_id},
+                       GET /presence/{room}/events (SSE: `here` on change, `gone` when access
+                       ends; re-checks token + authorize every 15 s), GET /presence.js:
+                       import { joinPresence } from '/presence.js';
+                       const p = joinPresence(room, {token, state, onChange: here => …});
+                       p.setState({...}); p.leave();   // here = one entry per tab, incl. p.clientId
+                       Postgres: NOTIFY spwa_presence + one LISTEN connection per worker, so
+                       changes arrive in ~0.2 s across workers. MySQL: 15 s polling only.
+                       Streams hold no pooled db connection while waiting.
 spwa.pwa         router(name, *, short_name, description, start_url, display,
                        theme_color, background_color, icons) -> APIRouter with
                        GET /manifest.webmanifest, GET /sw.js (both Cache-Control: no-cache).
@@ -315,7 +328,7 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, `_presence`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
 Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 
@@ -357,7 +370,7 @@ Small, low-magic flow:
 /Users/clausdahl/prj/misc/spwa/         # this repo
     src/spwa/                            # runtime library
         auth.py, db.py, identity.py, mail.py, cron.py
-        history.py, workspaces.py, tokens.py, mcp.py, pwa.py, web.py
+        history.py, workspaces.py, presence.py, tokens.py, mcp.py, pwa.py, web.py
         cli/                            # deploy tooling
             main.py     configure.py    deploy.py
             vault.py    project.py      crypto.py

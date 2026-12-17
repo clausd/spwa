@@ -58,6 +58,8 @@ And edit history (`spwa.history`, Postgres): `SELECT spwa_track('todos')` in a m
 records every change to that table with who made it and whether by browser, API token,
 MCP or cron. And sharing (`spwa.workspaces`): resources live in workspaces whose
 members are owners, editors or viewers; one `workspaces.require(...)` per route.
+And presence (`spwa.presence`): who else has this open, pushed live to the page by
+`/presence.js`.
 
 See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 

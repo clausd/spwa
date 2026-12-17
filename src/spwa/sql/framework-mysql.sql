@@ -96,6 +96,17 @@ CREATE TABLE IF NOT EXISTS _api_tokens (
     INDEX idx_api_tokens_user (user_id)
 ) ENGINE=InnoDB;
 
+-- Presence; see framework-postgres.sql and spwa.presence.
+CREATE TABLE IF NOT EXISTS _presence (
+    room       VARCHAR(128) NOT NULL,
+    client_id  VARCHAR(64) NOT NULL,
+    user_id    INT NOT NULL,
+    state      TEXT NOT NULL,
+    seen_at    TIMESTAMP NOT NULL,
+    PRIMARY KEY (room, client_id),
+    FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     VARCHAR(255) PRIMARY KEY,
     failed_count INT NOT NULL DEFAULT 0,

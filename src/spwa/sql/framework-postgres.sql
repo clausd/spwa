@@ -100,6 +100,18 @@ CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON _workspace_members(user
 ALTER TABLE _api_tokens ADD COLUMN IF NOT EXISTS
     workspace_id INTEGER REFERENCES _workspaces(id) ON DELETE CASCADE;
 
+-- Presence: who has a resource open right now. One row per open tab
+-- (client_id) in a room; a row not seen for spwa.presence.TTL seconds is gone.
+-- state is a small JSON object the app shares, e.g. which field someone edits.
+CREATE TABLE IF NOT EXISTS _presence (
+    room       TEXT NOT NULL,
+    client_id  TEXT NOT NULL,
+    user_id    INTEGER NOT NULL REFERENCES _auth(id) ON DELETE CASCADE,
+    state      TEXT NOT NULL DEFAULT '{}',
+    seen_at    TIMESTAMP NOT NULL,
+    PRIMARY KEY (room, client_id)
+);
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     TEXT PRIMARY KEY,
     failed_count INTEGER NOT NULL DEFAULT 0,
