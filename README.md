@@ -52,6 +52,9 @@ Four capabilities apps can opt into (`spwa.toml → [capabilities]`):
 
 Plus, for agents: personal API tokens (`spwa.tokens`) and an MCP endpoint (`spwa.mcp`) that
 exposes only the tasks you list in `<pkg>/agent.py` — not the whole API.
+And edit history (`spwa.history`, Postgres): `SELECT spwa_track('todos')` in a migration
+records every change to that table with who made it and whether by browser, API token,
+MCP or cron.
 
 See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 

@@ -8,6 +8,10 @@ Runtime API for apps:
 Every engine has a statement timeout (default 10 s, SPWA_DB_STATEMENT_TIMEOUT_MS,
 0 = off): a runaway query otherwise holds a pool connection and a worker thread
 until it finishes. Cron tasks run with it off — spwa.cron sets the variable to 0.
+
+SPWA_HISTORY_CHANNEL, when set, is the session-wide default channel for edit
+history (spwa.history); spwa.cron sets it to "cron". A request's own set_actor
+overrides it for that transaction.
 """
 from __future__ import annotations
 
@@ -75,9 +79,17 @@ def make_engine(url: str | None = None, *,
         url = "postgresql://" + url[len("postgres://"):]
     dialect = SQLDialect(_dialect_from_url(url))
     engine = create_engine(url)
+    statements = []
     timeout = _resolve_timeout(statement_timeout_ms)
     if timeout:
-        _set_statement_timeout(engine, dialect, timeout)
+        statements.append(_statement_timeout_sql(dialect, timeout))
+    channel = os.environ.get("SPWA_HISTORY_CHANNEL", "").strip()
+    if channel and dialect.db_type == "postgres":
+        if not channel.isalnum():
+            raise RuntimeError(f"SPWA_HISTORY_CHANNEL must be a plain word, got {channel!r}")
+        statements.append(f"SET spwa.channel = '{channel}'")
+    if statements:
+        _on_each_connection(engine, statements)
     return engine, dialect
 
 
@@ -85,18 +97,20 @@ def _resolve_timeout(explicit: int | None) -> int:
     return configured_statement_timeout_ms() if explicit is None else max(0, int(explicit))
 
 
-def _set_statement_timeout(engine: Engine, dialect: SQLDialect, ms: int) -> None:
-    """Set the timeout on each new DBAPI connection. Committed, so the pool's
-    rollback-on-return does not undo it."""
+def _statement_timeout_sql(dialect: SQLDialect, ms: int) -> str:
     if dialect.db_type == "postgres":
-        sql = f"SET statement_timeout = {ms}"
-    else:
-        sql = f"SET SESSION max_execution_time = {ms}"
+        return f"SET statement_timeout = {ms}"
+    return f"SET SESSION max_execution_time = {ms}"
 
+
+def _on_each_connection(engine: Engine, statements: list[str]) -> None:
+    """Run these on each new DBAPI connection. Committed, so the pool's
+    rollback-on-return does not undo them."""
     @event.listens_for(engine, "connect")
     def _on_connect(dbapi_conn, _record):
         cur = dbapi_conn.cursor()
-        cur.execute(sql)
+        for sql in statements:
+            cur.execute(sql)
         cur.close()
         dbapi_conn.commit()
 

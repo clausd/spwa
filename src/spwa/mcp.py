@@ -36,6 +36,8 @@ A tool gets the request's db connection and the user row (with "_token", as
 from get_current_user). Raise mcp.ToolError("…") to tell the agent what went
 wrong; the message is shown to it, and the transaction is rolled back. Any
 other exception is rolled back too, logged, and reported as an internal error.
+Writes to tables the app tracks (spwa.history) are attributed to the user with
+channel "mcp" and the token that made them.
 """
 from __future__ import annotations
 
@@ -51,6 +53,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ConfigDict, ValidationError, create_model
 from sqlalchemy.engine import Connection
 
+from spwa import history
 from spwa.auth import API_TOKEN_PREFIX, API_TOKEN_SCOPES, extract_bearer_token, resolve_api_token
 
 log = logging.getLogger("spwa.mcp")
@@ -206,6 +209,7 @@ def router(get_db, module, *, name: str = "spwa-app", version: str = "0.1.0",
             return _unauthorized("Unknown or expired API token")
         user, tok = found
         user["_token"] = {"kind": "api_token", "id": tok["id"], "scope": tok["scope"]}
+        history.set_actor(db, user, channel="mcp")
 
         method, msg_id = msg.get("method"), msg.get("id")
         params = msg.get("params") or {}

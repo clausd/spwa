@@ -15,6 +15,8 @@ from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from spwa import history
+
 
 # ── Password helpers ──────────────────────────────────────────────────────────
 
@@ -312,6 +314,9 @@ def make_get_current_user(get_db):
     {"kind": "session"} or {"kind": "api_token", "id": …, "scope": "read"|"write"}.
     A read-scoped API token is refused (403) on anything but GET/HEAD/OPTIONS,
     so existing routes need no changes to respect it.
+
+    It also attributes the request's writes to the user (spwa.history), so
+    tables an app tracks record who changed them and whether by session or token.
     """
     def get_current_user(
         request: Request,
@@ -330,6 +335,7 @@ def make_get_current_user(get_db):
             if tok["scope"] != "write" and request.method not in SAFE_METHODS:
                 raise HTTPException(status_code=403, detail="This API token is read-only")
             user["_token"] = {"kind": "api_token", "id": tok["id"], "scope": tok["scope"]}
+            history.set_actor(db, user)
             return user
 
         row = db.execute(
@@ -346,7 +352,9 @@ def make_get_current_user(get_db):
         if not row:
             raise HTTPException(status_code=401, detail="Unauthorized")
 
-        return {**row, "_token": {"kind": "session"}}
+        user = {**row, "_token": {"kind": "session"}}
+        history.set_actor(db, user)
+        return user
 
     return get_current_user
 

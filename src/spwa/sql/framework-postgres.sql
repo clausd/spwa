@@ -85,3 +85,67 @@ CREATE TABLE IF NOT EXISTS _migrations (
     name       TEXT PRIMARY KEY,
     applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Edit history: who changed what, and through which door. An app opts a table
+-- in from one of its migrations:
+--     SELECT spwa_track('todos');
+--     SELECT spwa_track('notes', ignore => ARRAY['search_vector']);
+-- Every insert, update and delete on it then lands here. The actor comes from
+-- transaction-local settings that get_current_user and the MCP endpoint set
+-- (spwa.history.set_actor), so routes and tools need no code of their own.
+-- An insert stores the new row, a delete the old one, an update only the
+-- columns that changed (old and new values). ignore'd columns are never stored.
+CREATE TABLE IF NOT EXISTS _history (
+    id         BIGSERIAL PRIMARY KEY,
+    table_name TEXT NOT NULL,
+    row_id     TEXT,                   -- the row's id column as text; NULL if it has none
+    op         TEXT NOT NULL,          -- insert | update | delete
+    old        JSONB,
+    new        JSONB,
+    actor_id   INTEGER,                -- _auth.id; no FK, so history outlives the account
+    channel    TEXT,                   -- web | api | mcp | cron; NULL when nobody was set
+    token_id   INTEGER,                -- _api_tokens.id when an API token acted
+    txid       BIGINT NOT NULL DEFAULT txid_current(),
+    at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_history_row   ON _history (table_name, row_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_actor ON _history (actor_id, id DESC);
+
+CREATE OR REPLACE FUNCTION _spwa_history() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    skip text[] := coalesce(TG_ARGV, '{}');
+    o jsonb;
+    n jsonb;
+    rid text;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD); rid := o ->> 'id'; o := o - skip; END IF;
+    IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW); rid := n ->> 'id'; n := n - skip; END IF;
+    IF TG_OP = 'UPDATE' THEN
+        SELECT jsonb_object_agg(d.key, d.value), jsonb_object_agg(d.key, n -> d.key)
+          INTO o, n
+          FROM jsonb_each(o) d
+         WHERE n -> d.key IS DISTINCT FROM d.value;
+        IF o IS NULL THEN RETURN NULL; END IF;  -- nothing we keep changed
+    END IF;
+    INSERT INTO _history (table_name, row_id, op, old, new, actor_id, channel, token_id)
+    VALUES (TG_TABLE_NAME, rid, lower(TG_OP), o, n,
+            nullif(current_setting('spwa.actor_id', true), '')::integer,
+            nullif(current_setting('spwa.channel', true), ''),
+            nullif(current_setting('spwa.token_id', true), '')::integer);
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION spwa_track(tbl regclass, ignore text[] DEFAULT '{}') RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('DROP TRIGGER IF EXISTS _spwa_history ON %s', tbl);
+    EXECUTE format(
+        'CREATE TRIGGER _spwa_history AFTER INSERT OR UPDATE OR DELETE ON %s '
+        'FOR EACH ROW EXECUTE FUNCTION _spwa_history(%s)',
+        tbl, coalesce((SELECT string_agg(quote_literal(c), ', ') FROM unnest(ignore) c), ''));
+END $$;
+
+CREATE OR REPLACE FUNCTION spwa_untrack(tbl regclass) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('DROP TRIGGER IF EXISTS _spwa_history ON %s', tbl);
+END $$;

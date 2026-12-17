@@ -189,6 +189,20 @@ spwa.mcp         router(get_db, agent_module, *, name, version, instructions, pa
                        raise mcp.ToolError("…") → isError result the agent sees + rollback;
                        other exceptions → rollback, logged, "Internal error".
                        dict results also go out as structuredContent. Not in agent.py = not reachable.
+spwa.history     Edit history ("edited by"), PostgreSQL only. Opt a table in from a migration:
+                       SELECT spwa_track('todos');  /  spwa_track('t', ignore => ARRAY['col'])
+                       A trigger writes each insert/update/delete to _history: op, row_id
+                       (the row's `id` as text), old/new JSONB (updates: changed columns only),
+                       actor_id, channel (web|api|mcp|cron), token_id, txid, at.
+                       get_current_user and /mcp set the actor for you, per TRANSACTION:
+                       after an explicit db.commit() mid-route, call set_actor(db, user) again.
+                       Cron tasks get channel "cron" (SPWA_HISTORY_CHANNEL).
+                       Read: for_row(db, table, id), last_edit(db, table, id),
+                       by_actor(db, user_id, table=None) — rows carry actor (username) and
+                       token_name. Erase: forget_rows(db, table, ids), forget_actor(db, uid),
+                       prune(db, older_than_days=N). History keeps values after a row is
+                       deleted: when a user deletes content or their account, forget it too.
+                       MySQL: set_actor is a no-op, readers raise.
 spwa.pwa         router(name, *, short_name, description, start_url, display,
                        theme_color, background_color, icons) -> APIRouter with
                        GET /manifest.webmanifest, GET /sw.js (both Cache-Control: no-cache).
@@ -251,7 +265,7 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
 Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 
