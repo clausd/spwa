@@ -74,9 +74,12 @@ def make_engine(url: str | None = None, *,
             "DATABASE_URL is not set. spwa deploys set this via systemd; "
             "for local dev, export it manually."
         )
-    # SQLAlchemy 2 uses 'postgresql://' but many tools produce 'postgres://'
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://"):]
+    # SQLAlchemy 2 uses 'postgresql://' but many tools produce 'postgres://'.
+    # Name the driver too: spwa installs psycopg2, and SQLAlchemy 2.1 made a
+    # bare postgresql:// mean psycopg 3, which a fresh install doesn't have.
+    for bare in ("postgres://", "postgresql://"):
+        if url.startswith(bare):
+            url = "postgresql+psycopg2://" + url[len(bare):]
     dialect = SQLDialect(_dialect_from_url(url))
     engine = create_engine(url)
     statements = []

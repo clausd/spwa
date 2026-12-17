@@ -114,3 +114,11 @@ def test_deploy_passes_stack_setting(tmp_path):
     assert env["SPWA_DB_STATEMENT_TIMEOUT_MS"] == "30000"
     del stack["capabilities"]["db"]["statement_timeout_ms"]
     assert "SPWA_DB_STATEMENT_TIMEOUT_MS" not in deploy._service_env(proj, stack, "x")
+
+
+def test_a_bare_postgres_url_uses_psycopg2():
+    """SQLAlchemy 2.1 reads postgresql:// as psycopg 3, which spwa doesn't install."""
+    for url in ("postgres:///x", "postgresql:///x", "postgresql+psycopg2:///x"):
+        engine, _ = db.make_engine(url, statement_timeout_ms=0)
+        assert engine.url.drivername == "postgresql+psycopg2"
+        engine.dispose()
