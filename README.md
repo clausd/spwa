@@ -60,6 +60,9 @@ MCP or cron. And sharing (`spwa.workspaces`): resources live in workspaces whose
 members are owners, editors or viewers; one `workspaces.require(...)` per route.
 And presence (`spwa.presence`): who else has this open, pushed live to the page by
 `/presence.js`.
+And live documents (`spwa.docs`): a JSON tree that several people and agents edit at
+once, with the server deciding the order, every edit attributed, and any past
+version recoverable. `/docs.js` is the browser side.
 
 See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 

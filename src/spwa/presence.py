@@ -45,9 +45,8 @@ refresh on that timer.
 """
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
+from contextlib import aclosing
 import re
 import time
 from typing import AsyncIterator, Awaitable, Callable
@@ -58,16 +57,15 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
+from spwa import live
 from spwa.auth import make_get_current_user
+from spwa.live import Hub, follow, sse
 from spwa.db import SQLDialect, get_db_dependency
 from spwa.web import json_body
-
-log = logging.getLogger("spwa.presence")
 
 TTL = 30             # seconds a tab stays present after its last heartbeat
 HEARTBEAT = 10       # seconds between heartbeats (presence.js)
 REFRESH = 15         # seconds between a stream's own refreshes
-COALESCE = 0.2       # seconds a stream waits after a wake-up, so a burst costs one query
 MAX_STATE = 2048     # bytes of JSON state per tab
 CHANNEL = "spwa_presence"
 
@@ -89,8 +87,7 @@ def _encode(state: dict | None) -> str:
 
 def notify(conn: Connection, room: str) -> None:
     """Wake every stream on room, in every worker, once this transaction commits."""
-    if conn.dialect.name == "postgresql":
-        conn.execute(text("SELECT pg_notify(:ch, :room)"), {"ch": CHANNEL, "room": room})
+    live.notify(conn, CHANNEL, room)
 
 
 # ── The table ────────────────────────────────────────────────────────────────
@@ -171,126 +168,27 @@ def sweep(conn: Connection) -> int:
     ).rowcount
 
 
-# ── Fan-out within one worker ────────────────────────────────────────────────
-
-class Hub:
-    """One LISTEN connection per process, waking the streams open on a room.
-
-    If it can't connect, or loses its connection, streams carry on with their
-    timed refreshes and the next subscribe tries again."""
-
-    RETRY_AFTER = 10
-
-    def __init__(self, dsn: str, channel: str = CHANNEL):
-        self.dsn, self.channel = dsn, channel
-        self._subs: dict[str, set[asyncio.Event]] = {}
-        self._conn = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._lock: asyncio.Lock | None = None
-        self._failed_at = 0.0
-
-    @property
-    def listening(self) -> bool:
-        return self._conn is not None
-
-    async def subscribe(self, room: str) -> asyncio.Event:
-        ev = asyncio.Event()
-        self._subs.setdefault(room, set()).add(ev)
-        await self.ensure()
-        return ev
-
-    def unsubscribe(self, room: str, ev: asyncio.Event) -> None:
-        subs = self._subs.get(room)
-        if subs:
-            subs.discard(ev)
-            if not subs:
-                del self._subs[room]
-
-    async def ensure(self) -> None:
-        loop = asyncio.get_running_loop()
-        if self._conn is not None and self._loop is loop:
-            return
-        if self._lock is None or self._loop is not loop:
-            self._drop()
-            self._lock, self._loop = asyncio.Lock(), loop
-        async with self._lock:
-            if self._conn is not None or time.monotonic() - self._failed_at < self.RETRY_AFTER:
-                return
-            try:
-                conn = await asyncio.to_thread(self._connect)
-            except Exception as e:  # noqa: BLE001
-                self._failed_at = time.monotonic()
-                log.warning("presence: no LISTEN connection (%s); streams fall back to polling", e)
-                return
-            loop.add_reader(conn.fileno(), self._readable)
-            self._conn = conn
-
-    def _connect(self):
-        import psycopg2
-        from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
-        conn = psycopg2.connect(self.dsn)
-        conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-        with conn.cursor() as cur:
-            cur.execute(f"LISTEN {self.channel}")
-        return conn
-
-    def _readable(self) -> None:
-        try:
-            self._conn.poll()
-        except Exception as e:  # noqa: BLE001
-            log.warning("presence: LISTEN connection lost (%s)", e)
-            self._drop()
-            self._failed_at = time.monotonic()
-            for subs in self._subs.values():
-                for ev in subs:
-                    ev.set()
-            return
-        while self._conn.notifies:
-            n = self._conn.notifies.pop(0)
-            for ev in self._subs.get(n.payload, ()):
-                ev.set()
-
-    def _drop(self) -> None:
-        if self._conn is None:
-            return
-        try:
-            if self._loop is not None and not self._loop.is_closed():
-                self._loop.remove_reader(self._conn.fileno())
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-        self._conn = None
-
+# ── Streams ──────────────────────────────────────────────────────────────────
 
 async def stream(room: str, refresh: Callable[[], Awaitable[str | None]],
                  hub: Hub | None, *, interval: float = REFRESH) -> AsyncIterator[str]:
     """SSE text for one open stream. refresh() returns the room's JSON, or None
-    when the viewer may no longer see it."""
-    ev = await hub.subscribe(room) if hub else asyncio.Event()
+    when the viewer may no longer see it; unchanged JSON is not sent again."""
     last = None
-    try:
-        while True:
-            ev.clear()
-            payload = await refresh()
-            if payload is None:
-                yield "event: gone\ndata: {}\n\n"
-                return
-            if payload != last:
-                yield f"event: here\ndata: {payload}\n\n"
-                last = payload
-            try:
-                await asyncio.wait_for(ev.wait(), interval)
-                await asyncio.sleep(COALESCE)
-            except asyncio.TimeoutError:
-                yield ": keepalive\n\n"
-                if hub:
-                    await hub.ensure()
-    finally:
-        if hub:
-            hub.unsubscribe(room, ev)
+
+    async def step() -> list[str] | None:
+        nonlocal last
+        payload = await refresh()
+        if payload is None:
+            return None
+        if payload == last:
+            return []
+        last = payload
+        return [sse("here", payload)]
+
+    async with aclosing(follow(room, step, hub, interval=interval)) as chunks:
+        async for chunk in chunks:
+            yield chunk
 
 
 # ── Router ───────────────────────────────────────────────────────────────────
@@ -369,19 +267,13 @@ export function joinPresence(room, { token, state = {}, onChange = () => {}, bas
 """
 
 
-def _hub_for(engine: Engine) -> Hub | None:
-    if engine.dialect.name != "postgresql":
-        return None
-    return Hub(engine.url.set(drivername="postgresql").render_as_string(hide_password=False))
-
-
 def router(engine: Engine, authorize: Callable[[Connection, dict, str], bool], *,
            hub: Hub | None = None) -> APIRouter:
     """Build the presence routes. authorize(db, user, room) says who may join a room."""
     r = APIRouter(tags=["presence"])
     get_db = get_db_dependency(engine)
     get_user = make_get_current_user(get_db)
-    hub = hub or _hub_for(engine)
+    hub = hub or live.hub_for(engine, CHANNEL)
     client_js = CLIENT_JS.replace("__HEARTBEAT__", str(HEARTBEAT))
 
     def _room(room: str) -> str:
@@ -457,10 +349,7 @@ def router(engine: Engine, authorize: Callable[[Connection, dict, str], bool], *
             result = await run_in_threadpool(check)
             return None if isinstance(result, int) else result
 
-        return StreamingResponse(
-            stream(room, refresh, hub),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return StreamingResponse(stream(room, refresh, hub), media_type="text/event-stream",
+                                 headers=live.SSE_HEADERS)
 
     return r

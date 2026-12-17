@@ -112,6 +112,32 @@ CREATE TABLE IF NOT EXISTS _presence (
     PRIMARY KEY (room, client_id)
 );
 
+-- Live documents: a JSON tree several people and agents edit at once. The
+-- server orders edits (JSON Patch batches) by version; _doc_ops is that order,
+-- with who made each edit, so it is also the document's history. See spwa.docs.
+CREATE TABLE IF NOT EXISTS _docs (
+    doc_key    TEXT PRIMARY KEY,
+    version    BIGINT NOT NULL DEFAULT 0,
+    doc        JSONB NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS _doc_ops (
+    doc_key   TEXT NOT NULL REFERENCES _docs(doc_key) ON DELETE CASCADE,
+    version   BIGINT NOT NULL,          -- the document's version after this batch
+    ops       JSONB NOT NULL,
+    undo      JSONB NOT NULL,           -- the ops that take version back to version - 1
+    client_id TEXT,                     -- the tab that sent it
+    op_id     TEXT,                     -- the client's id for the batch; makes retries safe
+    actor_id  INTEGER,
+    channel   TEXT,
+    token_id  INTEGER,
+    at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (doc_key, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_doc_ops_op ON _doc_ops (doc_key, op_id);
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     TEXT PRIMARY KEY,
     failed_count INTEGER NOT NULL DEFAULT 0,

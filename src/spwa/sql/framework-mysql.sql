@@ -107,6 +107,31 @@ CREATE TABLE IF NOT EXISTS _presence (
     FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- Live documents; see framework-postgres.sql and spwa.docs.
+CREATE TABLE IF NOT EXISTS _docs (
+    doc_key    VARCHAR(128) PRIMARY KEY,
+    version    BIGINT NOT NULL DEFAULT 0,
+    doc        LONGTEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS _doc_ops (
+    doc_key   VARCHAR(128) NOT NULL,
+    version   BIGINT NOT NULL,
+    ops       MEDIUMTEXT NOT NULL,
+    undo      MEDIUMTEXT NOT NULL,
+    client_id VARCHAR(64),
+    op_id     VARCHAR(64),
+    actor_id  INT,
+    channel   VARCHAR(16),
+    token_id  INT,
+    at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (doc_key, version),
+    UNIQUE KEY idx_doc_ops_op (doc_key, op_id),
+    FOREIGN KEY (doc_key) REFERENCES _docs(doc_key) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     VARCHAR(255) PRIMARY KEY,
     failed_count INT NOT NULL DEFAULT 0,

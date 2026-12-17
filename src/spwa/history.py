@@ -57,20 +57,27 @@ def _require_postgres(conn: Connection) -> None:
         raise RuntimeError("spwa.history needs PostgreSQL; MySQL apps have no _history")
 
 
-def set_actor(conn: Connection, user: dict | None, *, channel: str | None = None) -> None:
-    """Attribute the rest of this transaction's writes to user.
-
-    user is a row from get_current_user (its "_token" decides the channel and
-    token) or None for an unattributed actor such as a cron task. channel
-    overrides the one derived from the token."""
-    if not _is_postgres(conn):
-        return
+def actor_fields(user: dict | None, channel: str | None = None) -> tuple[int | None, str | None, int | None]:
+    """(actor_id, channel, token_id) for a user row from get_current_user, or
+    all None. channel overrides the one derived from the token."""
     tok = (user or {}).get("_token") or {}
     if channel is None:
         channel = {"session": "web", "api_token": "api"}.get(tok.get("kind"))
     if channel is not None and channel not in CHANNELS:
         raise ValueError(f"channel must be one of {', '.join(CHANNELS)}")
     token_id = tok.get("id") if tok.get("kind") == "api_token" else None
+    return (user["id"] if user else None), channel, token_id
+
+
+def set_actor(conn: Connection, user: dict | None, *, channel: str | None = None) -> None:
+    """Attribute the rest of this transaction's writes to user.
+
+    user is a row from get_current_user (its "_token" decides the channel and
+    token) or None for an unattributed actor such as a cron task. channel
+    overrides the one derived from the token."""
+    _, channel, token_id = actor_fields(user, channel)
+    if not _is_postgres(conn):
+        return
     conn.execute(
         text("""
             SELECT set_config('spwa.actor_id', :a, true),

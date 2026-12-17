@@ -176,7 +176,7 @@ def _dsn():
 
 def test_notify_wakes_a_stream_long_before_its_refresh(engine):
     alice, _ = _user(engine)
-    hub = presence.Hub(_dsn())
+    hub = presence.Hub(_dsn(), presence.CHANNEL)
 
     async def refresh():
         def q():
@@ -219,7 +219,7 @@ def test_stream_ends_when_access_does():
 
 
 def test_hub_without_a_database_falls_back_quietly():
-    hub = presence.Hub("postgresql://nobody@127.0.0.1:1/none?connect_timeout=1")
+    hub = presence.Hub("postgresql://nobody@127.0.0.1:1/none?connect_timeout=1", presence.CHANNEL)
 
     async def main():
         await hub.subscribe("r")

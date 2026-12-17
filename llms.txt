@@ -266,6 +266,27 @@ spwa.presence    Who else has a resource open, live. router(engine, authorize) w
                        Postgres: NOTIFY spwa_presence + one LISTEN connection per worker, so
                        changes arrive in ~0.2 s across workers. MySQL: 15 s polling only.
                        Streams hold no pooled db connection while waiting.
+spwa.docs        Live JSON documents several people/agents edit at once, server-ordered.
+                       router(engine, authorize) with authorize(db, user, key, need="read"|"write").
+                       The app creates them: docs.create(db, "board:42", {...}). Edits are JSON
+                       Patch batches (add/remove/replace/test). Rule: a stale edit (base < version)
+                       still applies to object keys (last write wins) but a path picking an
+                       array element by position is refused 409 unless only the same client_id
+                       edited since; /arr/- appends are always fine. So: objects keyed by id.
+                       Key order is not preserved (jsonb).
+                       Server: docs.apply(db, key, ops, base=None, client_id, op_id, user) -> version
+                       (op_id makes retries idempotent), get, delete, ops_since, trim(keep=1000).
+                       History both ways: each batch stores its inverse → docs.at(db, key, version)
+                       rebuilds a past state, docs.restore(db, key, version) brings it back as a
+                       new edit. _doc_ops rows carry actor/channel (web|api|mcp)/token like _history.
+                       Routes: GET /docs/{key}, POST /docs/{key}/ops {ops, base?, client_id?, op_id?}
+                       → {version} | 409 {error, version}, GET /docs/{key}/events?since=N (SSE:
+                       snapshot, ops, gone), GET /docs.js:
+                       import { openDoc } from '/docs.js';
+                       const d = openDoc(key, {token, onChange: (doc, version) => …, onReject});
+                       await d.ready; d.apply([{op:'replace', path:'/title', value:'x'}]);
+                       Client shows confirmed state + its own pending edits; converges on the
+                       server's order. Limits: 100 ops / 64 KB per batch, 1 MB per document.
 spwa.pwa         router(name, *, short_name, description, start_url, display,
                        theme_color, background_color, icons) -> APIRouter with
                        GET /manifest.webmanifest, GET /sw.js (both Cache-Control: no-cache).
@@ -328,7 +349,7 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, `_presence`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, `_presence`, `_docs`, `_doc_ops`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
 Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 
@@ -370,7 +391,7 @@ Small, low-magic flow:
 /Users/clausdahl/prj/misc/spwa/         # this repo
     src/spwa/                            # runtime library
         auth.py, db.py, identity.py, mail.py, cron.py
-        history.py, workspaces.py, presence.py, tokens.py, mcp.py, pwa.py, web.py
+        history.py, workspaces.py, live.py, presence.py, docs.py, tokens.py, mcp.py, pwa.py, web.py
         cli/                            # deploy tooling
             main.py     configure.py    deploy.py
             vault.py    project.py      crypto.py
