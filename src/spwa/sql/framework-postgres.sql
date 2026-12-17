@@ -118,10 +118,27 @@ CREATE TABLE IF NOT EXISTS _presence (
 CREATE TABLE IF NOT EXISTS _docs (
     doc_key    TEXT PRIMARY KEY,
     version    BIGINT NOT NULL DEFAULT 0,
-    doc        JSONB NOT NULL,
+    doc        JSONB NOT NULL,            -- the head: everything but the collections
+    collections JSONB NOT NULL DEFAULT '[]',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE _docs ADD COLUMN IF NOT EXISTS collections JSONB NOT NULL DEFAULT '[]';
+
+-- A collection's items, one record each (a brainmeld row, a todo): the
+-- document reads {..., "<coll>": {"<item_id>": data}}. version is the
+-- document version that last changed the item; _doc_ops says by whom.
+CREATE TABLE IF NOT EXISTS _doc_items (
+    doc_key  TEXT NOT NULL REFERENCES _docs(doc_key) ON DELETE CASCADE,
+    coll     TEXT NOT NULL,
+    item_id  TEXT NOT NULL,
+    data     JSONB NOT NULL,
+    version  BIGINT NOT NULL,
+    PRIMARY KEY (doc_key, coll, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_items_data ON _doc_items USING GIN (data jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS idx_doc_items_text
+    ON _doc_items USING GIN (jsonb_to_tsvector('simple', data, '["string"]'));
 
 CREATE TABLE IF NOT EXISTS _doc_ops (
     doc_key   TEXT NOT NULL REFERENCES _docs(doc_key) ON DELETE CASCADE,

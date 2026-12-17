@@ -274,6 +274,11 @@ spwa.docs        Live JSON documents several people/agents edit at once, server-
                        array element by position is refused 409 unless only the same client_id
                        edited since; /arr/- appends are always fine. So: objects keyed by id.
                        Key order is not preserved (jsonb).
+                       Collections: docs.create(db, key, {..., "rows": {}}, collections=["rows"])
+                       stores each /rows/<id> item as its own _doc_items record (jsonb), read and
+                       written alone; same protocol and client. docs.find(db, keys, "rows",
+                       contains={...}, words="…") searches items across documents (GIN, Postgres),
+                       with edited_by/channel/edited_at of each item's last change.
                        Server: docs.apply(db, key, ops, base=None, client_id, op_id, user) -> version
                        (op_id makes retries idempotent), get, delete, ops_since, trim(keep=1000).
                        History both ways: each batch stores its inverse → docs.at(db, key, version)
@@ -349,7 +354,7 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, `_presence`, `_docs`, `_doc_ops`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, `_presence`, `_docs`, `_doc_ops`, `_doc_items`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
 Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 

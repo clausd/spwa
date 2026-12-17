@@ -24,6 +24,18 @@ with arrays only where order is the point, and those edited by whole value.
 Object key order is not kept (Postgres stores jsonb with its keys sorted):
 where order matters, keep it in a field or an array.
 
+Collections: a document can name top-level keys whose items are stored one
+record each in _doc_items, instead of inside the document's own JSON:
+
+    docs.create(db, "outline:7", {"title": "Plan", "rows": {}}, collections=["rows"])
+
+Clients still see one tree ({"title": ..., "rows": {"<id>": {...}}}) and send
+the same patches; an edit to /rows/<id>/... reads and writes that record only.
+Each record knows the version that last changed it, so _doc_ops says who did.
+find() searches items across documents by JSON containment and by words, on
+GIN indexes. A collection always stays an object: it can be emptied or
+replaced, never removed or turned into something else.
+
 In the app:
 
     from spwa import docs
@@ -70,7 +82,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection, Engine
 
 from spwa import history, live
@@ -86,8 +98,11 @@ MAX_OPS = 100                 # per batch
 MAX_BATCH = 64 * 1024         # bytes of JSON per batch
 MAX_DOC = 1024 * 1024         # bytes of JSON per document
 CATCH_UP = 500                # batches a stream replays before sending a snapshot instead
+MAX_COLLECTIONS = 8
+MAX_ITEM_ID = 128
 
 KEY_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
+COLL_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
 ID_RE = re.compile(r"\A[A-Za-z0-9_-]{8,64}\Z")
 INDEX_RE = re.compile(r"\A(0|[1-9][0-9]*)\Z")
 
@@ -276,23 +291,122 @@ def check_key(key: str) -> str:
     return key
 
 
-def create(conn: Connection, key: str, doc: Any = None) -> None:
-    """Start a document at version 0. Raises ValueError if the key is taken."""
-    check_key(key)
-    encoded = _dump({} if doc is None else doc)
+def _check_collections(collections) -> list[str]:
+    names = list(collections)
+    if len(names) > MAX_COLLECTIONS or len(set(names)) != len(names) \
+            or not all(isinstance(c, str) and COLL_RE.match(c) for c in names):
+        raise ValueError(f"collections: up to {MAX_COLLECTIONS} distinct names like 'rows'")
+    return names
+
+
+def _split(doc: Any, colls: list[str], *, creating: bool = False) -> tuple[Any, dict[str, dict]]:
+    """(head, {coll: items}). Raises ValueError for a shape collections can't
+    hold. Only a new document may leave a collection out (it starts empty)."""
+    if not colls:
+        return doc, {}
+    if not isinstance(doc, dict):
+        raise ValueError("a document with collections must stay an object")
+    items = {}
+    for c in colls:
+        if c not in doc and not creating:
+            raise ValueError(f"/{c} is a collection and can't be removed; empty it instead")
+        value = doc.get(c, {})
+        if not isinstance(value, dict):
+            raise ValueError(f"/{c} is a collection: it must stay an object of items by id")
+        for item_id in value:
+            if not 1 <= len(item_id) <= MAX_ITEM_ID:
+                raise ValueError(f"an item id in /{c} must be 1-{MAX_ITEM_ID} characters")
+        items[c] = value
+    return {k: v for k, v in doc.items() if k not in colls}, items
+
+
+def _check_size(value, what: str) -> str:
+    encoded = _dump(value)
     if len(encoded.encode()) > MAX_DOC:
-        raise ValueError(f"a document may be at most {MAX_DOC} bytes of JSON")
+        raise ValueError(f"{what} would exceed {MAX_DOC} bytes of JSON")
+    return encoded
+
+
+def _needed(ops: list, colls: list[str]) -> dict[str, set | None]:
+    """Which items a batch can touch: {coll: {ids}}, or None for all of them."""
+    need: dict[str, set | None] = {}
+    for op in ops:
+        try:
+            tokens = _pointer(op.get("path") if isinstance(op, dict) else None)
+        except PatchError:
+            continue   # apply_patch will refuse it
+        if not tokens:
+            return {c: None for c in colls}
+        c = tokens[0]
+        if c not in colls or need.get(c, set()) is None:
+            continue
+        if len(tokens) == 1:
+            need[c] = None
+        else:
+            need.setdefault(c, set()).add(tokens[1])
+    return need
+
+
+def _items(conn: Connection, key: str, coll: str, ids: set | None = None) -> dict:
+    sql = "SELECT item_id, data FROM _doc_items WHERE doc_key = :k AND coll = :c"
+    params: dict = {"k": key, "c": coll}
+    if ids is not None:
+        if not ids:
+            return {}
+        sql += " AND item_id IN :ids"
+        params["ids"] = list(ids)
+    stmt = text(sql + " ORDER BY item_id")
+    if ids is not None:
+        stmt = stmt.bindparams(bindparam("ids", expanding=True))
+    return {r["item_id"]: _load(r["data"]) for r in conn.execute(stmt, params).mappings()}
+
+
+def _write_items(conn: Connection, key: str, coll: str, before: dict, after: dict, version: int) -> None:
+    for item_id, data in after.items():
+        if item_id in before and _same(before[item_id], data):
+            continue
+        encoded = _check_size(data, f"/{coll}/{item_id}")
+        params = {"k": key, "c": coll, "i": item_id, "data": encoded, "v": version}
+        if item_id in before:
+            conn.execute(text(f"UPDATE _doc_items SET data = {_json(conn, 'data')}, version = :v "
+                              "WHERE doc_key = :k AND coll = :c AND item_id = :i"), params)
+        else:
+            conn.execute(text(f"INSERT INTO _doc_items (doc_key, coll, item_id, data, version) "
+                              f"VALUES (:k, :c, :i, {_json(conn, 'data')}, :v)"), params)
+    gone = [i for i in before if i not in after]
+    if gone:
+        conn.execute(text("DELETE FROM _doc_items WHERE doc_key = :k AND coll = :c AND item_id IN :ids")
+                     .bindparams(bindparam("ids", expanding=True)), {"k": key, "c": coll, "ids": gone})
+
+
+def create(conn: Connection, key: str, doc: Any = None, *, collections=()) -> None:
+    """Start a document at version 0. Raises ValueError if the key is taken.
+
+    collections names top-level keys whose items are stored one record each
+    (see _doc_items): create(db, "doc:1", {"title": "t", "rows": {}}, collections=["rows"])."""
+    check_key(key)
+    colls = _check_collections(collections)
+    head, items = _split({} if doc is None else doc, colls, creating=True)
+    encoded = _check_size(head, "the document")
     if conn.execute(text("SELECT 1 FROM _docs WHERE doc_key = :k"), {"k": key}).first():
         raise ValueError(f"document {key} exists")
-    conn.execute(text(f"INSERT INTO _docs (doc_key, version, doc) VALUES (:k, 0, {_json(conn, 'doc')})"),
-                 {"k": key, "doc": encoded})
+    conn.execute(text(f"INSERT INTO _docs (doc_key, version, doc, collections) "
+                      f"VALUES (:k, 0, {_json(conn, 'doc')}, {_json(conn, 'colls')})"),
+                 {"k": key, "doc": encoded, "colls": _dump(colls)})
+    for c, value in items.items():
+        _write_items(conn, key, c, {}, value, 0)
 
 
 def get(conn: Connection, key: str) -> dict | None:
-    """{key, version, doc}, or None."""
-    row = conn.execute(text("SELECT version, doc FROM _docs WHERE doc_key = :k"),
+    """{key, version, doc} with every collection filled in, or None."""
+    row = conn.execute(text("SELECT version, doc, collections FROM _docs WHERE doc_key = :k"),
                        {"k": key}).mappings().first()
-    return {"key": key, "version": row["version"], "doc": _load(row["doc"])} if row else None
+    if not row:
+        return None
+    doc = _load(row["doc"])
+    for c in _load(row["collections"]) or []:
+        doc[c] = _items(conn, key, c)
+    return {"key": key, "version": row["version"], "doc": doc}
 
 
 def delete(conn: Connection, key: str) -> bool:
@@ -329,13 +443,18 @@ def apply(conn: Connection, key: str, ops: list, *, base: int | None = None,
         if done is not None:
             return done
 
-    row = conn.execute(text("SELECT version, doc FROM _docs WHERE doc_key = :k FOR UPDATE"),
+    row = conn.execute(text("SELECT version, doc, collections FROM _docs WHERE doc_key = :k FOR UPDATE"),
                        {"k": key}).mappings().first()
     if row is None:
         raise NotFound(key)
-    version, doc = row["version"], _load(row["doc"])
+    version, head = row["version"], _load(row["doc"])
+    colls = _load(row["collections"]) or []
     if base is not None and not 0 <= base <= version:
         raise Conflict(f"base {base} is not a version of this document", version)
+
+    # Only the items this batch can reach are read; the rest stay put.
+    loaded = {c: _items(conn, key, c, ids) for c, ids in _needed(ops, colls).items()}
+    doc = {**head, **{c: loaded.get(c, {}) for c in colls}} if colls else head
 
     positional = base is None or base == version or (client_id is not None and not conn.execute(
         text("""SELECT 1 FROM _doc_ops WHERE doc_key = :k AND version > :base
@@ -343,13 +462,17 @@ def apply(conn: Connection, key: str, ops: list, *, base: int | None = None,
         {"k": key, "base": base, "cid": client_id}).first())
     try:
         doc, undo = apply_with_undo(doc, ops, positional=positional)
-    except PatchError as e:
+        new_head, new_items = _split(doc, colls)
+        encoded = _check_size(new_head, "the document")
+    except (PatchError, ValueError) as e:
         raise Conflict(str(e), version) from None
-    encoded = _dump(doc)
-    if len(encoded.encode()) > MAX_DOC:
-        raise Conflict(f"the document would exceed {MAX_DOC} bytes of JSON", version)
 
     version += 1
+    try:
+        for c, before in loaded.items():
+            _write_items(conn, key, c, before, new_items[c], version)
+    except ValueError as e:
+        raise Conflict(str(e), version - 1) from None
     conn.execute(text(f"UPDATE _docs SET version = :v, doc = {_json(conn, 'doc')}, "
                       "updated_at = CURRENT_TIMESTAMP WHERE doc_key = :k"),
                  {"v": version, "doc": encoded, "k": key})
@@ -422,6 +545,36 @@ def trim(conn: Connection, key: str, *, keep: int = 1000) -> int:
         return 0
     return conn.execute(text("DELETE FROM _doc_ops WHERE doc_key = :k AND version <= :v"),
                         {"k": key, "v": newest - keep}).rowcount
+
+
+def find(conn: Connection, keys: list[str], coll: str, *, contains: dict | None = None,
+         words: str | None = None, limit: int = 50) -> list[dict]:
+    """Items of coll across the documents in keys (the caller says which the
+    user may read), newest change first. contains is JSON containment
+    ({"props": {"status": "done"}}); words matches any string inside the item.
+    Each result has doc_key, item_id, data, version and who last edited it
+    (edited_by, channel, edited_at; None for an item untouched since create).
+    PostgreSQL only: both filters use _doc_items' GIN indexes."""
+    if not _is_pg(conn):
+        raise RuntimeError("docs.find needs PostgreSQL")
+    sql = """
+        SELECT i.doc_key, i.item_id, i.data, i.version,
+               u.username AS edited_by, o.channel, o.at AS edited_at
+        FROM   _doc_items i
+        LEFT   JOIN _doc_ops o ON o.doc_key = i.doc_key AND o.version = i.version
+        LEFT   JOIN _auth u    ON u.id = o.actor_id
+        WHERE  i.doc_key = ANY(:keys) AND i.coll = :c
+    """
+    params: dict = {"keys": list(keys), "c": coll, "lim": limit}
+    if contains is not None:
+        sql += " AND i.data @> CAST(:contains AS JSONB)"
+        params["contains"] = _dump(contains)
+    if words:
+        sql += """ AND jsonb_to_tsvector('simple', i.data, '["string"]')
+                       @@ plainto_tsquery('simple', :words)"""
+        params["words"] = words
+    sql += " ORDER BY i.version DESC, i.doc_key, i.item_id LIMIT :lim"
+    return [{**r, "data": _load(r["data"])} for r in conn.execute(text(sql), params).mappings()]
 
 
 # ── Router ───────────────────────────────────────────────────────────────────

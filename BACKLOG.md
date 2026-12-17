@@ -38,3 +38,12 @@ Readme can drop its own `connect` listener and `AMADEUS_STATEMENT_TIMEOUT_MS`.
   `AMADEUS_DISCOVER_ALLOW_PRIVATE=1`). Any app that fetches a URL a user typed
   needs the same check. Proposal: a small `spwa.net` helper, an httpx client or
   transport that resolves and checks each hop.
+
+## Connecting a user across spwa apps: a handshake, not an identity service
+
+today.classy.dk and a hosted brainmeld should be able to act for the same
+person without a central login. Idea: signed in to app A, "connect to B";
+B sends you to A with a one-time request, A asks you to confirm, then hands B
+an API token narrowed to what you agreed (tokens can already be narrowed to a
+workspace). Each side keeps "my user ↔ their user" and either can revoke.
+Until then an agent bridges apps by holding a token for each MCP endpoint.

@@ -112,8 +112,19 @@ CREATE TABLE IF NOT EXISTS _docs (
     doc_key    VARCHAR(128) PRIMARY KEY,
     version    BIGINT NOT NULL DEFAULT 0,
     doc        LONGTEXT NOT NULL,
+    collections TEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS _doc_items (
+    doc_key  VARCHAR(128) NOT NULL,
+    coll     VARCHAR(32) NOT NULL,
+    item_id  VARCHAR(128) NOT NULL,
+    data     LONGTEXT NOT NULL,
+    version  BIGINT NOT NULL,
+    PRIMARY KEY (doc_key, coll, item_id),
+    FOREIGN KEY (doc_key) REFERENCES _docs(doc_key) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS _doc_ops (

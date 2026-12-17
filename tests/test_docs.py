@@ -425,3 +425,181 @@ def test_events_refuse_before_streaming(engine, client):
 def test_client_js_is_served(client):
     r = client.get("/docs.js")
     assert r.status_code == 200 and "export function openDoc" in r.text
+
+
+# ── Collections: items stored one record each ────────────────────────────────
+
+def _items_table(engine, key="outline:1"):
+    with engine.connect() as c:
+        return {r["item_id"]: (r["data"], r["version"]) for r in c.execute(
+            text("SELECT item_id, data, version FROM _doc_items WHERE doc_key = :k"), {"k": key}).mappings()}
+
+
+def _outline(engine):
+    with engine.begin() as c:
+        docs.create(c, "outline:1", {"title": "Plan", "columns": {"c1": {"name": "Status"}},
+                                     "rows": {"r1": {"pos": "a0", "text": "one"},
+                                              "r2": {"pos": "a1", "text": "two"}}},
+                    collections=["rows"])
+
+
+def _apply_o(engine, ops, **kw):
+    with engine.begin() as c:
+        return docs.apply(c, "outline:1", ops, **kw)
+
+
+def test_collection_items_are_records(engine):
+    _outline(engine)
+    with engine.connect() as c:
+        head = c.execute(text("SELECT doc FROM _docs WHERE doc_key = 'outline:1'")).scalar()
+        assert head == {"title": "Plan", "columns": {"c1": {"name": "Status"}}}
+        assert docs.get(c, "outline:1")["doc"]["rows"] == {"r1": {"pos": "a0", "text": "one"},
+                                                             "r2": {"pos": "a1", "text": "two"}}
+    assert _items_table(engine) == {"r1": ({"pos": "a0", "text": "one"}, 0),
+                                    "r2": ({"pos": "a1", "text": "two"}, 0)}
+
+
+def test_an_edit_touches_only_its_items(engine):
+    _outline(engine)
+    assert _apply_o(engine, [{"op": "replace", "path": "/rows/r1/text", "value": "ONE"}]) == 1
+    assert _apply_o(engine, [{"op": "add", "path": "/rows/r3", "value": {"pos": "a2", "text": "three"}},
+                             {"op": "add", "path": "/rows/r2/props", "value": {"c1": "done"}}]) == 2
+    assert _apply_o(engine, [{"op": "replace", "path": "/title", "value": "Plan B"}]) == 3
+    items = _items_table(engine)
+    assert {i: v for i, (_, v) in items.items()} == {"r1": 1, "r2": 2, "r3": 2}
+    assert _apply_o(engine, [{"op": "remove", "path": "/rows/r1"}]) == 4
+    assert set(_items_table(engine)) == {"r2", "r3"}
+    with engine.connect() as c:
+        assert docs.get(c, "outline:1")["doc"] == {
+            "title": "Plan B", "columns": {"c1": {"name": "Status"}},
+            "rows": {"r2": {"pos": "a1", "text": "two", "props": {"c1": "done"}},
+                     "r3": {"pos": "a2", "text": "three"}}}
+
+
+def test_collections_keep_their_shape(engine):
+    _outline(engine)
+    for ops in ([{"op": "remove", "path": "/rows"}],
+                [{"op": "replace", "path": "/rows", "value": [1]}],
+                [{"op": "replace", "path": "", "value": {"title": "x"}}],
+                [{"op": "replace", "path": "", "value": [1]}],
+                [{"op": "add", "path": "/rows/" + "x" * 200, "value": {}}]):
+        with pytest.raises(docs.Conflict):
+            _apply_o(engine, ops)
+    # a whole collection may be emptied or replaced, though
+    _apply_o(engine, [{"op": "replace", "path": "/rows", "value": {"z": {"text": "only"}}}])
+    assert set(_items_table(engine)) == {"z"}
+
+
+def test_tests_and_missing_items(engine):
+    _outline(engine)
+    with pytest.raises(docs.Conflict):
+        _apply_o(engine, [{"op": "remove", "path": "/rows/nope"}])
+    with pytest.raises(docs.Conflict, match="test failed"):
+        _apply_o(engine, [{"op": "test", "path": "/rows", "value": {}}])
+    _apply_o(engine, [{"op": "test", "path": "/rows/r1/text", "value": "one"},
+                      {"op": "replace", "path": "/rows/r1/text", "value": "uno"}])
+
+
+def test_collection_history_and_restore(engine):
+    _outline(engine)
+    _apply_o(engine, [{"op": "remove", "path": "/rows/r2"}])
+    _apply_o(engine, [{"op": "replace", "path": "/rows/r1/text", "value": "changed"}])
+    with engine.begin() as c:
+        assert docs.at(c, "outline:1", 0)["rows"]["r2"] == {"pos": "a1", "text": "two"}
+        docs.restore(c, "outline:1", 0)
+    assert {i: d for i, (d, _) in _items_table(engine).items()} == {
+        "r1": {"pos": "a0", "text": "one"}, "r2": {"pos": "a1", "text": "two"}}
+
+
+def test_create_checks_collections(engine):
+    with engine.begin() as c:
+        with pytest.raises(ValueError):
+            docs.create(c, "o:2", {}, collections=["Rows"])
+        with pytest.raises(ValueError):
+            docs.create(c, "o:2", {"rows": []}, collections=["rows"])
+        docs.create(c, "o:2", {"title": "t"}, collections=["rows"])
+        assert docs.get(c, "o:2")["doc"] == {"title": "t", "rows": {}}
+
+
+def test_find_items(engine):
+    alice, _ = _user(engine)
+    _outline(engine)
+    with engine.begin() as c:
+        docs.create(c, "outline:2", {"rows": {"q": {"text": ["Fix ", {"t": "login", "m": ["strong"]}],
+                                                    "props": {"c1": "done"}}}}, collections=["rows"])
+        docs.create(c, "outline:3", {"rows": {"s": {"text": "login secret", "props": {"c1": "done"}}}},
+                    collections=["rows"])
+    _apply_o(engine, [{"op": "add", "path": "/rows/r1/props", "value": {"c1": "done"}}],
+             user={"id": alice, "_token": {"kind": "session"}})
+    with engine.connect() as c:
+        done = docs.find(c, ["outline:1", "outline:2"], "rows", contains={"props": {"c1": "done"}})
+        assert [(r["doc_key"], r["item_id"]) for r in done] == [("outline:1", "r1"), ("outline:2", "q")]
+        assert (done[0]["edited_by"], done[0]["channel"]) == ("alice", "web")
+        assert done[1]["edited_by"] is None                       # untouched since create
+        hits = docs.find(c, ["outline:1", "outline:2"], "rows", words="login")
+        assert [r["item_id"] for r in hits] == ["q"]              # outline:3 not in keys
+        assert docs.find(c, ["outline:1"], "rows", words="two")[0]["item_id"] == "r2"
+
+
+@pytest.mark.skipif(not NODE, reason="node not installed")
+def test_docs_js_against_a_collection_doc(engine, tmp_path):
+    """The browser client over a live server, with rows as records."""
+    import socket
+    import time as _time
+    _outline(engine)
+    _, a_sess = _user(engine, "alice")
+    _, b_sess = _user(engine, "bob")
+    app_py = tmp_path / "liveapp.py"
+    app_py.write_text(f"""
+from fastapi import FastAPI
+from spwa import db, docs
+engine, _ = db.make_engine("postgresql:///{DB_NAME}")
+app = FastAPI()
+app.include_router(docs.router(engine, lambda db, user, key, need: True))
+""")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = subprocess.Popen([sys.executable, "-m", "uvicorn", "liveapp:app", "--port", str(port),
+                               "--workers", "2", "--app-dir", str(tmp_path)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**__import__("os").environ, "PYTHONPATH": str(BASE_DIR / "src")})
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.1).close()
+                break
+            except OSError:
+                _time.sleep(0.1)
+        (tmp_path / "drive.mjs").write_text(f"""
+const B = 'http://127.0.0.1:{port}';
+const src = await (await fetch(`${{B}}/docs.js`)).text();
+const {{ openDoc }} = await import('data:text/javascript,' + encodeURIComponent(src));
+const open = (tok) => openDoc('outline:1', {{ token: tok, base: B }});
+const a = open('{a_sess}'), b = open('{b_sess}');
+await Promise.all([a.ready, b.ready]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+for (let i = 0; i < 25; i++) {{
+  a.apply([{{ op: 'add', path: `/rows/a${{i}}`, value: {{ pos: `b${{i}}`, text: `a${{i}}` }} }}]);
+  b.apply([{{ op: 'add', path: `/rows/b${{i}}`, value: {{ pos: `c${{i}}`, text: `b${{i}}` }} }}]);
+  if (i % 4 === 0) {{ a.apply([{{ op: 'replace', path: '/rows/r1/text', value: `a${{i}}` }}]);
+                      b.apply([{{ op: 'replace', path: '/rows/r1/text', value: `b${{i}}` }}]); }}
+  await sleep(Math.random() * 15);
+}}
+for (let t = 0; t < 100 && (a.pending || b.pending || a.version !== b.version); t++) await sleep(100);
+await sleep(400);
+const canon = (v) => Array.isArray(v) ? v.map(canon) : (v && typeof v === 'object')
+  ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v;
+process.stdout.write(JSON.stringify({{ a: canon(a.doc), b: canon(b.doc), version: a.version }}));
+a.close(); b.close(); process.exit(0);
+""")
+        out = json.loads(subprocess.run([NODE, str(tmp_path / "drive.mjs")], check=True,
+                                        capture_output=True, text=True, timeout=60).stdout)
+    finally:
+        server.terminate()
+        server.wait(10)
+    with engine.connect() as c:
+        server_doc = docs.get(c, "outline:1")
+    assert out["a"] == out["b"] == server_doc["doc"]
+    assert out["version"] == server_doc["version"] == 64
+    assert len(server_doc["doc"]["rows"]) == 52
