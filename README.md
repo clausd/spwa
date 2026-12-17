@@ -54,7 +54,8 @@ Plus, for agents: personal API tokens (`spwa.tokens`) and an MCP endpoint (`spwa
 exposes only the tasks you list in `<pkg>/agent.py` — not the whole API.
 And edit history (`spwa.history`, Postgres): `SELECT spwa_track('todos')` in a migration
 records every change to that table with who made it and whether by browser, API token,
-MCP or cron.
+MCP or cron. And sharing (`spwa.workspaces`): resources live in workspaces whose
+members are owners, editors or viewers; one `workspaces.require(...)` per route.
 
 See [spwa-todo](https://github.com/clausd/spwa-todo) for a reference app that uses all four.
 

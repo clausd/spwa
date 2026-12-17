@@ -141,7 +141,8 @@ def test_create_use_list_revoke(engine, client):
     r = client.get("/whoami", headers=bearer(pat))
     assert r.status_code == 200
     assert r.json() == {"username": "alice",
-                        "via": {"kind": "api_token", "id": created["id"], "scope": "write"}}
+                        "via": {"kind": "api_token", "id": created["id"], "scope": "write",
+                                "workspace_id": None}}
 
     listed = client.get("/api-tokens", headers=bearer(session)).json()
     assert [t["name"] for t in listed] == ["claude"]

@@ -34,7 +34,8 @@ checked per tool: a read token does not see write tools and cannot call them.
 
 A tool gets the request's db connection and the user row (with "_token", as
 from get_current_user). Raise mcp.ToolError("…") to tell the agent what went
-wrong; the message is shown to it, and the transaction is rolled back. Any
+wrong; the message is shown to it, and the transaction is rolled back. So is
+an HTTPException's detail, such as spwa.workspaces.require's refusal. Any
 other exception is rolled back too, logged, and reported as an internal error.
 Writes to tables the app tracks (spwa.history) are attributed to the user with
 channel "mcp" and the token that made them.
@@ -47,14 +48,16 @@ import logging
 import typing
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from pydantic import ConfigDict, ValidationError, create_model
 from sqlalchemy.engine import Connection
 
 from spwa import history
-from spwa.auth import API_TOKEN_PREFIX, API_TOKEN_SCOPES, extract_bearer_token, resolve_api_token
+from spwa.auth import (
+    API_TOKEN_PREFIX, API_TOKEN_SCOPES, extract_bearer_token, resolve_api_token, token_info,
+)
 
 log = logging.getLogger("spwa.mcp")
 
@@ -188,6 +191,9 @@ def router(get_db, module, *, name: str = "spwa-app", version: str = "0.1.0",
         except ToolError as e:
             db.rollback()
             return failed(str(e))
+        except HTTPException as e:  # e.g. workspaces.require refusing access
+            db.rollback()
+            return failed(str(e.detail))
         except Exception:
             db.rollback()
             log.exception("MCP tool %s failed", t.name)
@@ -208,7 +214,7 @@ def router(get_db, module, *, name: str = "spwa-app", version: str = "0.1.0",
         if not found:
             return _unauthorized("Unknown or expired API token")
         user, tok = found
-        user["_token"] = {"kind": "api_token", "id": tok["id"], "scope": tok["scope"]}
+        user["_token"] = token_info(tok)
         history.set_actor(db, user, channel="mcp")
 
         method, msg_id = msg.get("method"), msg.get("id")

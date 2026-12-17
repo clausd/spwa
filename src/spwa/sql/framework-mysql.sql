@@ -56,6 +56,26 @@ CREATE TABLE IF NOT EXISTS _magic_links (
     INDEX idx_magic_email (email, created_at)
 ) ENGINE=InnoDB;
 
+-- Workspaces and their members; see framework-postgres.sql and spwa.workspaces.
+CREATE TABLE IF NOT EXISTS _workspaces (
+    id           INT AUTO_INCREMENT PRIMARY KEY,
+    name         VARCHAR(255) NOT NULL,
+    personal_for INT UNIQUE,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (personal_for) REFERENCES _auth(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS _workspace_members (
+    workspace_id INT NOT NULL,
+    user_id      INT NOT NULL,
+    role         VARCHAR(16) NOT NULL,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (workspace_id, user_id),
+    FOREIGN KEY (workspace_id) REFERENCES _workspaces(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
+    INDEX idx_workspace_members_user (user_id)
+) ENGINE=InnoDB;
+
 -- Long-lived personal API tokens a user hands to an agent or script. Only the
 -- SHA-256 of the token is stored; the token itself is shown once, at creation.
 -- scope is 'read' (safe HTTP methods only) or 'write' (everything).
@@ -69,7 +89,10 @@ CREATE TABLE IF NOT EXISTS _api_tokens (
     expires_at   TIMESTAMP NULL DEFAULT NULL,
     last_used_at TIMESTAMP NULL DEFAULT NULL,
     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- narrowed to one workspace; NULL = everywhere the user is a member
+    workspace_id INT NULL DEFAULT NULL,
     FOREIGN KEY (user_id) REFERENCES _auth(id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id) REFERENCES _workspaces(id) ON DELETE CASCADE,
     INDEX idx_api_tokens_user (user_id)
 ) ENGINE=InnoDB;
 

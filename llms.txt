@@ -167,16 +167,35 @@ spwa.identity    router(get_db, dialect, *, app_name, app_url, email_template,
                 get_current_user(get_db)         # alias for spwa.auth.make_get_current_user
                     # Accepts session tokens AND personal API tokens (spwa_pat_…).
                     # Row gets "_token": {"kind": "session"} or
-                    # {"kind": "api_token", "id", "scope": "read"|"write"}.
+                    # {"kind": "api_token", "id", "scope": "read"|"write", "workspace_id"}.
                     # read-scoped tokens get 403 on anything but GET/HEAD/OPTIONS.
 spwa.auth.make_require_session(get_current_user) -> dependency that 403s API tokens.
                     Use it on every route that deletes an account or user content:
                     deletion is done by a signed-in person, never through an API token.
 spwa.tokens      router(get_db, dialect, *, max_ttl_days=None) -> APIRouter with
-                       GET /api-tokens, POST /api-tokens {name, scope?, expires_in_days?}
+                       GET /api-tokens, POST /api-tokens {name, scope?, expires_in_days?, workspace_id?}
                        → {id, token, …} (token shown once), DELETE /api-tokens/{id}.
                        Session-only: an API token cannot list/mint/revoke tokens.
                        Tokens are stored as SHA-256 in _api_tokens, never raw.
+                       workspace_id narrows a token to one workspace the user belongs to.
+spwa.workspaces  Who may touch which resources. Resource tables carry workspace_id
+                       (FK _workspaces(id) ON DELETE CASCADE); members hold one role:
+                       owner > editor > viewer. No per-resource ACLs.
+                       require(db, user, ws_id, need="editor") -> role, else HTTPException
+                         404 (no access, or ws_id None for a missing row) / 403 (role too low).
+                         Inside an MCP tool its detail is shown to the agent.
+                       can(...) -> bool, role(...) -> str|None, ids(db, user, need="viewer")
+                         -> [ws_id] for list queries, list_for(db, user).
+                       personal(db, user_id) -> the user's own workspace (made on first use,
+                         never shared, never deleted). Single-user apps: use only this.
+                       Tokens never exceed their user: a narrowed token sees one workspace,
+                       a read token is a viewer, any token is at most an editor.
+                       router(get_db): GET/POST /workspaces, PATCH/DELETE /workspaces/{id},
+                       GET/POST /workspaces/{id}/members {email, role},
+                       PATCH/DELETE /workspaces/{id}/members/{user_id}. All writes need a
+                       session (tokens can't grant access). Always keeps one owner.
+                       Members are existing accounts, added by email; no invitations yet.
+                       _workspace_members is history-tracked on Postgres.
 spwa.mcp         router(get_db, agent_module, *, name, version, instructions, path="/mcp")
                        -> APIRouter with POST /mcp (MCP Streamable HTTP, stateless, JSON
                        responses; GET → 405). Exposes ONLY the functions in the app's
@@ -265,7 +284,7 @@ Keys must be `UPPER_SNAKE_CASE` and may not be `DATABASE_URL` or start with `SPW
 
 ## Framework tables (applied by `spwa deploy`)
 
-`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
+`_auth`, `_sessions`, `_email_verifications`, `_magic_links`, `_api_tokens`, `_login_attempts`, `_migrations`, `_workspaces`, `_workspace_members`, and on Postgres `_history` plus the functions `spwa_track`/`spwa_untrack`. Definitions in `src/spwa/sql/framework-{postgres,mysql}.sql`. Apps must NOT redefine these; add app tables in `<app>/migrations/*.sql`.
 
 Note: framework SQL is re-applied on every `spwa deploy` **and** `spwa update` (it is idempotent: `CREATE TABLE IF NOT EXISTS`), so a new framework table reaches deployed apps on their next update. Columns added to an existing framework table still need an `ALTER TABLE … ADD COLUMN IF NOT EXISTS` alongside the `CREATE TABLE` (as `password_algo` has). Exception: **adopted** apps skip framework SQL entirely (the app user may not own the pre-spwa tables) — give them new framework tables via the app's own migration.
 

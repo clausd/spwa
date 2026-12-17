@@ -9,9 +9,13 @@ Usage:
     app.include_router(tokens.router(get_db, dialect))
 
 Provides:
-    GET    /api-tokens          → [{id, name, prefix, scope, created_at, last_used_at, expires_at}]
-    POST   /api-tokens          → {id, token, name, prefix, scope, expires_at}  (201; token shown once)
+    GET    /api-tokens          → [{id, name, prefix, scope, workspace_id, created_at, last_used_at, expires_at}]
+    POST   /api-tokens          → {id, token, name, prefix, scope, workspace_id, expires_at}  (201; token shown once)
+                                  {name, scope?, expires_in_days?, workspace_id?}
     DELETE /api-tokens/{id}     → {ok: 1}
+
+workspace_id narrows the token to one workspace the user belongs to (see
+spwa.workspaces); without it the token reaches every workspace the user does.
 
 Managing tokens requires a *session* — an API token cannot mint or revoke
 tokens, so a leaked one can't entrench itself.
@@ -35,6 +39,7 @@ from spwa.auth import (
 )
 from spwa.db import SQLDialect
 from spwa.web import json_body
+from spwa.workspaces import member_role
 
 MAX_TOKENS_PER_USER = 50
 
@@ -63,6 +68,7 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
         name = (body.get("name") or "").strip()
         scope = body.get("scope") or "write"
         days = body.get("expires_in_days")
+        workspace_id = body.get("workspace_id")
 
         if not name:
             return _err("name is required", 400)
@@ -70,6 +76,10 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
             return _err(f"scope must be one of {', '.join(API_TOKEN_SCOPES)}", 400)
         if days is not None and (not isinstance(days, int) or days < 1):
             return _err("expires_in_days must be a positive whole number", 400)
+        if workspace_id is not None and (
+                not isinstance(workspace_id, int) or isinstance(workspace_id, bool)
+                or member_role(db, workspace_id, user["id"]) is None):
+            return _err("workspace_id must be a workspace you belong to", 400)
         if max_ttl_days:
             if days is None:
                 return _err(f"expires_in_days is required (at most {max_ttl_days})", 400)
@@ -79,10 +89,11 @@ def router(get_db, dialect: SQLDialect, *, max_ttl_days: int | None = None) -> A
             return _err(f"Too many tokens — revoke one first (limit {MAX_TOKENS_PER_USER})", 409)
 
         ttl = days * 86400 if days else None
-        token, token_id = create_api_token(db, dialect, user["id"], name, scope=scope, ttl=ttl)
+        token, token_id = create_api_token(db, dialect, user["id"], name, scope=scope, ttl=ttl,
+                                           workspace_id=workspace_id)
         return JSONResponse(
             {"id": token_id, "token": token, "name": name, "prefix": api_token_prefix(token),
-             "scope": scope, "expires_at": int(time.time()) + ttl if ttl else None},
+             "scope": scope, "workspace_id": workspace_id, "expires_at": int(time.time()) + ttl if ttl else None},
             status_code=201,
         )
 

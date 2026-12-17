@@ -75,6 +75,31 @@ CREATE TABLE IF NOT EXISTS _api_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON _api_tokens(user_id);
 
+-- Workspaces: who may touch which resources. An app's resource tables carry a
+-- workspace_id; a member holds one role in a workspace: owner, editor or viewer.
+-- Each user can have one personal workspace (personal_for), made on first use.
+-- See spwa.workspaces.
+CREATE TABLE IF NOT EXISTS _workspaces (
+    id           SERIAL PRIMARY KEY,
+    name         TEXT NOT NULL,
+    personal_for INTEGER UNIQUE REFERENCES _auth(id) ON DELETE CASCADE,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS _workspace_members (
+    workspace_id INTEGER NOT NULL REFERENCES _workspaces(id) ON DELETE CASCADE,
+    user_id      INTEGER NOT NULL REFERENCES _auth(id) ON DELETE CASCADE,
+    role         TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (workspace_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON _workspace_members(user_id);
+
+-- A token may be narrowed to one workspace: it then acts as its user there
+-- and nowhere else. NULL means everywhere the user is a member.
+ALTER TABLE _api_tokens ADD COLUMN IF NOT EXISTS
+    workspace_id INTEGER REFERENCES _workspaces(id) ON DELETE CASCADE;
+
 CREATE TABLE IF NOT EXISTS _login_attempts (
     username     TEXT PRIMARY KEY,
     failed_count INTEGER NOT NULL DEFAULT 0,
@@ -149,3 +174,6 @@ CREATE OR REPLACE FUNCTION spwa_untrack(tbl regclass) RETURNS void LANGUAGE plpg
 BEGIN
     EXECUTE format('DROP TRIGGER IF EXISTS _spwa_history ON %s', tbl);
 END $$;
+
+-- Access changes are worth a trail of their own.
+SELECT spwa_track('_workspace_members');

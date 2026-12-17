@@ -218,12 +218,15 @@ def api_token_prefix(token: str) -> str:
 
 
 def create_api_token(conn: Connection, dialect, user_id: int, name: str, *,
-                     scope: str = "write", ttl: int | None = None) -> tuple[str, int]:
+                     scope: str = "write", ttl: int | None = None,
+                     workspace_id: int | None = None) -> tuple[str, int]:
     """
     Mint a token for user_id and return (raw_token, row_id).
 
     The raw token is not stored anywhere — show it to the user once.
-    ttl is in seconds; None means the token never expires.
+    ttl is in seconds; None means the token never expires. workspace_id
+    narrows the token to that one workspace (see spwa.workspaces); the
+    caller checks the user is a member.
     """
     name = (name or "").strip()
     if not name:
@@ -235,11 +238,11 @@ def create_api_token(conn: Connection, dialect, user_id: int, name: str, *,
     expires = dialect.from_unixtime(":exp") if ttl else "NULL"
     conn.execute(
         text(f"""
-            INSERT INTO _api_tokens (user_id, name, token_hash, prefix, scope, expires_at)
-            VALUES (:uid, :name, :hash, :prefix, :scope, {expires})
+            INSERT INTO _api_tokens (user_id, name, token_hash, prefix, scope, expires_at, workspace_id)
+            VALUES (:uid, :name, :hash, :prefix, :scope, {expires}, :ws)
         """),
         {"uid": user_id, "name": name[:255], "hash": hash_api_token(token),
-         "prefix": api_token_prefix(token), "scope": scope,
+         "prefix": api_token_prefix(token), "scope": scope, "ws": workspace_id,
          "exp": int(time.time()) + ttl if ttl else None},
     )
     row_id = conn.execute(
@@ -253,7 +256,7 @@ def list_api_tokens(conn: Connection, user_id: int) -> list[dict]:
     """A user's tokens, newest first. Never includes the hash."""
     rows = conn.execute(
         text("""
-            SELECT id, name, prefix, scope, expires_at, last_used_at, created_at
+            SELECT id, name, prefix, scope, workspace_id, expires_at, last_used_at, created_at
             FROM   _api_tokens
             WHERE  user_id = :uid
             ORDER  BY created_at DESC, id DESC
@@ -279,7 +282,7 @@ def resolve_api_token(conn: Connection, token: str) -> tuple[dict, dict] | None:
     """
     tok = conn.execute(
         text("""
-            SELECT id, user_id, scope
+            SELECT id, user_id, scope, workspace_id
             FROM   _api_tokens
             WHERE  token_hash = :h
               AND  (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
@@ -302,6 +305,12 @@ def resolve_api_token(conn: Connection, token: str) -> tuple[dict, dict] | None:
     return dict(user), dict(tok)
 
 
+def token_info(tok: dict) -> dict:
+    """The "_token" entry a user row carries when an API token resolved it."""
+    return {"kind": "api_token", "id": tok["id"], "scope": tok["scope"],
+            "workspace_id": tok["workspace_id"]}
+
+
 # ── Current-user dependency factory ──────────────────────────────────────────
 
 def make_get_current_user(get_db):
@@ -311,7 +320,8 @@ def make_get_current_user(get_db):
 
     Accepts both session tokens (from /login) and personal API tokens
     (spwa_pat_…). The returned row carries a "_token" key saying which:
-    {"kind": "session"} or {"kind": "api_token", "id": …, "scope": "read"|"write"}.
+    {"kind": "session"} or {"kind": "api_token", "id": …, "scope": "read"|"write",
+    "workspace_id": … or None}.
     A read-scoped API token is refused (403) on anything but GET/HEAD/OPTIONS,
     so existing routes need no changes to respect it.
 
@@ -334,7 +344,7 @@ def make_get_current_user(get_db):
             user, tok = found
             if tok["scope"] != "write" and request.method not in SAFE_METHODS:
                 raise HTTPException(status_code=403, detail="This API token is read-only")
-            user["_token"] = {"kind": "api_token", "id": tok["id"], "scope": tok["scope"]}
+            user["_token"] = token_info(tok)
             history.set_actor(db, user)
             return user
 
